@@ -28,6 +28,7 @@
 #include <iomanip>
 #include <cctype>
 #include <unordered_map>
+#include <regex>
 
 #pragma comment(lib, "psapi.lib")
 
@@ -109,6 +110,8 @@ struct SearchArgs {
     std::vector<uint8_t>     badChars;     // ← nuevo
     bool                     valid         = false;
     std::vector<std::string> permFilters;   // ← nuevo: "R--", "RW-", etc.
+    std::string              filterRegex;      // ← patrón raw
+    bool                     hasFilterRegex = false;
 };
 
 // ─── get loaded modules ───────────────────────────────────────────────────────
@@ -119,6 +122,30 @@ struct ModInfo {
     std::string path;
 };
 
+
+// ─── Devuelve hasta 'maxInsns' instrucciones desde 'addr' como texto ────────
+static std::string disassembleAt(duint addr, size_t maxInsns) {
+    std::string out;
+    duint cur = addr;
+    for (size_t i = 0; i < maxInsns; ++i) {
+        BASIC_INSTRUCTION_INFO info;
+        memset(&info, 0, sizeof(info));
+        DbgDisasmFastAt(cur, &info);
+        if (info.size == 0) break;
+
+        // trim por si x64dbg añade espacios
+        std::string ins = info.instruction;
+        size_t a = ins.find_first_not_of(" \t");
+        size_t b = ins.find_last_not_of(" \t");
+        if (a == std::string::npos) break;
+        ins = ins.substr(a, b - a + 1);
+
+        if (!out.empty()) out += "; ";
+        out += ins;
+        cur += info.size;
+    }
+    return out;
+}
 
 // ─── Obtener un registro vía DbgValFromString ───────────────────────────────
 static duint getRegisterValue(const char* regName) {
@@ -972,6 +999,10 @@ static void printHelp() {
         "                or \"\\x00\\x0A\\x0D\\x1A\"\n\n"
         "      -RWX      filtrar las paginas por permissiones\n"
         "      Combine with OR:  -RX -RWX  →  (R-X) or (RWX)\n\n"
+        "      -FilterRegex <pat>  keep hits against <module>: <disasm> | <formatted_line>\n"
+        "                          matches the regex (case-insensitive).\n"
+        "                          Example: -FilterRegex \"jmp|call\"\n"
+        "                                   -FilterRegex \"^epg\\\\.dll:.*ret\"\n\n"
         "  erc++ -SearchModules, <pattern>, -Modules, <list>[, <flag>...]\n"
         "    Same as SearchMemory but restricted to specific modules.\n"
         "    <list> accepts wildcards: 'ep*.dll', '*user*', 'nt?ll.dll'\n\n"
@@ -1009,6 +1040,9 @@ static void printHelp() {
 	"  erc++ --Pattern, c, 1000\n"
 	"  erc++ -analyze\n"
 	"  erc++ -analyze, -b, \"00 0A\"\n"
+        "  erc++ -SearchMemory, \"pop ?; pop ?; ret\", -FilterRegex, \"jmp\"\n"
+        "  erc++ -SearchModules, \"FF E4\", -Modules, ep*.dll, -FilterRegex, \"^epg\"\n"
+	"\n"
     );
 }
 
@@ -1081,7 +1115,26 @@ static SearchArgs parseArgv(int argc, char* argv[], int start) {
                 badBytes = { 0x00, 0x0A, 0x0D, 0x1A };
             sa.badChars = badBytes;
         }
-	else {
+	else if (lo == "-filterregex" || lo == "-regex") {
+            if (i + 1 >= argc) {
+                logErr("-FilterRegex requires a pattern");
+                return sa;
+            }
+            ++i;
+            std::string next(argv[i]);
+            // Quitar comillas simples o dobles que x64dbg no elimina
+            size_t a = next.find_first_not_of(" \t'\"");
+            size_t b = next.find_last_not_of(" \t'\"");
+            if (a != std::string::npos)
+                next = next.substr(a, b - a + 1);
+            if (next.empty()) {
+                logErr("-FilterRegex pattern is empty");
+                return sa;
+            }
+            sa.filterRegex    = next;
+            sa.hasFilterRegex = true;
+        }
+        else {
             // Intentar parsear como filtro de permisos: -R, -RW, -RX, -RWX, -X, -W, ...
             std::string permSpec;
             bool isPerm = false;
@@ -1115,6 +1168,19 @@ static void doSearch(const SearchArgs& sa, bool modulesOnly) {
     std::vector<PatternByte> pat;
     std::vector<GadgetPart>  gadgetParts;
 
+    // Compilar el filtro de regex una sola vez (fuera del bucle)
+    std::regex regexFilter;
+    bool       useRegex = false;
+    if (sa.hasFilterRegex) {
+        try {
+            regexFilter = std::regex(sa.filterRegex, std::regex::icase);
+            useRegex    = true;
+        } catch (const std::regex_error& e) {
+            logErr("Invalid regex '" + sa.filterRegex + "': " + e.what());
+            return;
+        }
+    }
+
     if (!resolvePattern(sa.pattern, pat, gadgetParts)) return;
 
     // Build display string for the pattern
@@ -1140,6 +1206,8 @@ static void doSearch(const SearchArgs& sa, bool modulesOnly) {
     if (sa.filterSafeSEH) filterDesc += " -SafeSEH";
     if (sa.filterDEP)     filterDesc += " -DEP";
     if (sa.filterRebase)  filterDesc += " -Rebase";
+    if (useRegex)
+        filterDesc += " -Regex[" + sa.filterRegex + "]";
     if (!sa.permFilters.empty()) {
         std::string disp;
         for (size_t i = 0; i < sa.permFilters.size(); ++i) {
@@ -1239,6 +1307,25 @@ static void doSearch(const SearchArgs& sa, bool modulesOnly) {
                     if (perms == p) { match = true; break; }
                 }
                 if (!match) continue;
+            }
+
+            // 4) regex contra "<module>: <disasm> | <formatted_line>"
+            if (useRegex) {
+                size_t insnCount = gadgetParts.empty() ? 1 : gadgetParts.size();
+                std::string disasm = disassembleAt(addr, insnCount);
+
+                // Reconstruir la MISMA línea que se imprimirá más abajo:
+                //   _plugin_logprintf("[erc++]    %s  %s  [%s]\n", addr, mod.name, perms);
+                // (sin el \n, y sin códigos ANSI, porque los hits no llevan color)
+                std::string formatted =
+                    std::string("[erc++]    ") + fmtAddr(addr) +
+                    "  " + mod.name + "  [" + perms + "]";
+
+                std::string haystack = mod.name + ": " + disasm +
+                                       " | " + formatted;
+
+                if (!std::regex_search(haystack, regexFilter))
+                    continue;
             }
 
             validHits.push_back({ addr, perms });
