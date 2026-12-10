@@ -767,8 +767,19 @@ static bool resolvePattern(const std::string& raw,
                            std::vector<GadgetPart>& gadgetParts)
 {
     std::string lo = toLower(raw);
-    std::string s  = raw;
-    std::replace(s.begin(), s.end(), '+', ';');
+
+    // ';' siempre separa. '+' separa solo FUERA de corchetes,
+    // para no romper [ebp+5], [esp+8], [eax+ecx*4+0x10], etc.
+    std::string s;
+    s.reserve(raw.size());
+    int depth = 0;
+    for (char c : raw) {
+        if (c == '[') ++depth;
+        else if (c == ']' && depth > 0) --depth;
+
+        if (c == '+' && depth == 0) s += ';';
+        else                        s += c;
+    }
 
     auto pushExact = [&](uint8_t b) {
         out.push_back({b, false, false, 0x00, 0xFF});
