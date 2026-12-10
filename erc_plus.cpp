@@ -602,6 +602,7 @@ enum class MatchType {
     Exact,       // "ret", "jmp esp"       → instrucción completa exacta
     MnemOnly,    // "pop ?", "add ?"       → mnemónico base, cualquier operando
     MnemWithOps, // "add eax, ?"           → mnemónico + destino fijo, src wildcard
+    AnyInsn,     // "?"   ← nuevo
 };
 
 struct GadgetPart {
@@ -613,6 +614,14 @@ struct GadgetPart {
 // ─── parser de una parte del gadget ──────────────────────────────────────────
 static GadgetPart parseGadgetPart(const std::string& partLo) {
     GadgetPart gp{};
+
+  // "?" o "??" → cualquier instrucción
+    if (partLo == "?" || partLo == "??") {
+        gp.type     = MatchType::AnyInsn;
+        gp.mnemonic = "";
+        gp.fixedOps = "";
+        return gp;
+    }
 
     // "add eax, ?" → MnemWithOps
     size_t commaWild = partLo.rfind(", ?");
@@ -751,6 +760,10 @@ static bool validateGadget(duint address, const std::vector<GadgetPart>& parts, 
                     return false;
             }
             break;
+
+        case MatchType::AnyInsn:
+            // acepta cualquier instrucción, sea cual sea su mnemónico y tamaño
+            break;
         }
 
         // Avanza por el tamaño REAL de la instrucción
@@ -791,11 +804,11 @@ static bool resolvePattern(const std::string& raw,
         out.push_back({0x00, true, false, 0x00, 0xFF});
     };
 
-    // ── Gadget multi-instrucción ─────────────────────────────────────────────
+        // ── Gadget multi-instrucción ─────────────────────────────────────────────
     if (s.find(';') != std::string::npos) {
-        std::vector<PatternByte> combined;
-        std::vector<GadgetPart>  parts;
-        bool ok = true;
+        std::vector<GadgetPart> parts;
+        bool ok       = true;
+        bool emitting = true;   // true hasta que aparezca la 1ª parte variable
 
         std::istringstream iss(s);
         std::string part;
@@ -810,69 +823,98 @@ static bool resolvePattern(const std::string& raw,
             GadgetPart gp = parseGadgetPart(partLo);
             parts.push_back(gp);
 
-            switch (gp.type) {
-            case MatchType::MnemOnly:
-                if (gp.mnemonic == "pop") {
-                    // pop reg = 1 byte en rango 0x58-0x5F
-                    pushWildRange(0x58, 0x5F);
-                } else {
-                    // Otro mnemónico wildcard: ancla de 1 byte
-                    // validateGadget verificará el mnemónico real
-                    pushWildAny();
-                }
-                break;
+            if (!emitting) continue;   // ya no emitimos más bytes
 
-            case MatchType::MnemWithOps:
-                // Tamaño desconocido → ancla de 1 byte cualquiera
-                pushWildAny();
-                break;
+            bool emitted = false;
+
+            switch (gp.type) {
 
             case MatchType::Exact: {
                 auto pit = INSN_MAP.find(partLo);
                 if (pit != INSN_MAP.end()) {
                     for (uint8_t byte : pit->second)
                         pushExact(byte);
+                    emitted = true;
                 } else {
-                    // Fallback: auto-ensamblar con el ensamblador de x64dbg
                     unsigned char dest[16] = {0};
                     int  asmSize = 0;
                     char error[256] = {0};
                     bool asmOk = Script::Assembler::AssembleEx(
                         0, dest, &asmSize, partLo.c_str(), error);
+
+                    // Reintento sin prefijo de segmento
                     if (!asmOk || asmSize <= 0) {
-                        std::string errMsg = "Unknown instruction '" + part +
-                                             "' (assembly failed";
-                        if (error[0]) errMsg += ": " + std::string(error);
-                        errMsg += ").";
+                        std::string noSeg = partLo;
+                        static const char* segs[] = {"ds:","cs:","es:","ss:","fs:","gs:"};
+                        for (auto sp : segs) {
+                            size_t p;
+                            while ((p = noSeg.find(sp)) != std::string::npos)
+                                noSeg.erase(p, 3);
+                        }
+                        std::string tmp;
+                        bool prevSp = false;
+                        for (char c : noSeg) {
+                            if (c == ' ') { if (!prevSp) tmp += ' '; prevSp = true; }
+                            else          { tmp += c; prevSp = false; }
+                        }
+                        memset(dest, 0, sizeof(dest));
+                        asmSize = 0;
+                        error[0] = 0;
+                        asmOk = Script::Assembler::AssembleEx(
+                            0, dest, &asmSize, tmp.c_str(), error);
+                    }
+
+                    if (!asmOk || asmSize <= 0) {
+                        std::string errMsg = "Unknown instruction '" + part + "'";
+                        if (error[0]) errMsg += " (" + std::string(error) + ")";
+                        errMsg += ".";
                         logErr(errMsg);
                         ok = false;
                     } else {
                         for (int k = 0; k < asmSize; ++k)
                             pushExact(dest[k]);
+                        emitted = true;
                     }
                 }
                 break;
             }
+
+            case MatchType::MnemOnly:
+                if (gp.mnemonic == "pop") {
+                    // pop reg = 1 byte en rango 0x58-0x5F
+                    pushWildRange(0x58, 0x5F);
+                    emitted = true;
+                }
+                // resto de mnemónicos: tamaño variable → no emitir
+                break;
+
+            case MatchType::MnemWithOps:
+            case MatchType::AnyInsn:
+                // Tamaño variable → no emitir
+                break;
             }
+
+            if (!emitted) emitting = false;
 
             if (!ok) break;
         }
 
-        if (ok && !combined.empty()) {
-            out         = combined;
-            gadgetParts = parts;
-            return true;
+        // Validaciones finales
+        if (!ok || parts.empty()) return false;
+
+        if (parts[0].type == MatchType::AnyInsn) {
+            logErr("Gadget cannot start with '?': a concrete anchor is required.");
+            return false;
+        }
+        if (out.empty()) {
+            logErr("Gadget has no concrete instructions to anchor the search.");
+            return false;
         }
 
-        // ── BUG FIX: combined se llenó arriba pero nunca se usó ──────────────
-        // Corregido: usamos `out` directamente via pushExact/pushWild*
-        if (ok && !out.empty()) {
-            gadgetParts = parts;
-            return true;
-        }
-
-        return false;
+        gadgetParts = parts;
+        return true;
     }
+
 
     // ── Mnemónico simple ─────────────────────────────────────────────────────
     {
