@@ -18,6 +18,8 @@
 #include "pluginsdk/_scriptapi_memory.h"
 #include "pluginsdk/_scriptapi_misc.h"
 #include "pluginsdk/bridgemain.h"
+#include <fstream>
+#include "pluginsdk/_scriptapi_assembler.h"
 
 #include <windows.h>
 #include <psapi.h>
@@ -112,6 +114,8 @@ struct SearchArgs {
     std::vector<std::string> permFilters;   // ← nuevo: "R--", "RW-", etc.
     std::string              filterRegex;      // ← patrón raw
     bool                     hasFilterRegex = false;
+    std::string              queryFile;
+    bool                     hasQuery      = false;
 };
 
 // ─── get loaded modules ───────────────────────────────────────────────────────
@@ -122,6 +126,17 @@ struct ModInfo {
     std::string path;
 };
 
+
+// ─── format address ───────────────────────────────────────────────────────────
+static std::string fmtAddr(duint addr) {
+    std::ostringstream ss;
+#ifdef _WIN64
+    ss << "0x" << std::uppercase << std::hex << std::setw(16) << std::setfill('0') << addr;
+#else
+    ss << "0x" << std::uppercase << std::hex << std::setw(8)  << std::setfill('0') << addr;
+#endif
+    return ss.str();
+}
 
 // ─── Devuelve hasta 'maxInsns' instrucciones desde 'addr' como texto ────────
 static std::string disassembleAt(duint addr, size_t maxInsns) {
@@ -631,6 +646,43 @@ static GadgetPart parseGadgetPart(const std::string& partLo) {
     return gp;
 }
 
+// ─── Normaliza texto de instrucción para comparación ────────────────────────
+// - quita prefijos de segmento redundantes (ds:, cs:, es:, ss:, fs:, gs:)
+// - colapsa espacios múltiples, trimea, lowercased (por comodidad)
+static std::string normalizeInsn(const std::string& insn) {
+    std::string s = toLower(insn);
+    std::string out;
+    size_t i = 0;
+    while (i < s.size()) {
+        if (i + 3 <= s.size()) {
+            std::string pfx = s.substr(i, 3);
+            if (pfx == "ds:" || pfx == "cs:" || pfx == "es:" ||
+                pfx == "ss:" || pfx == "fs:" || pfx == "gs:") {
+                i += 3;
+                while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+                continue;
+            }
+        }
+        out += s[i];
+        ++i;
+    }
+    std::string clean;
+    bool prevSpace = false;
+    for (char c : out) {
+        if (c == ' ' || c == '\t') {
+            if (!prevSpace) clean += ' ';
+            prevSpace = true;
+        } else {
+            clean += c;
+            prevSpace = false;
+        }
+    }
+    size_t a = clean.find_first_not_of(' ');
+    size_t b = clean.find_last_not_of(' ');
+    if (a == std::string::npos) return "";
+    return clean.substr(a, b - a + 1);
+}
+
 // ─── split instrucción en base + operandos ───────────────────────────────────
 static void splitInstruction(const std::string& insn,
                              std::string& base,
@@ -678,26 +730,24 @@ static bool validateGadget(duint address, const std::vector<GadgetPart>& parts, 
         switch (gp.type) {
 
         case MatchType::Exact:
-            if (actual != gp.mnemonic)
+            if (normalizeInsn(actual) != normalizeInsn(gp.mnemonic))
                 return false;
             break;
 
         case MatchType::MnemOnly:
-            // "pop ?" → acepta "pop eax", "pop ebx", etc.
-            // "add ?" → acepta "add eax, 0x10", "add var_4, 2", etc.
-            if (actualBase != gp.mnemonic)
+            if (normalizeInsn(actualBase) != normalizeInsn(gp.mnemonic))
                 return false;
             break;
 
         case MatchType::MnemWithOps:
-            // "add eax, ?" → base=="add" y ops empieza con "eax,"
-            if (actualBase != gp.mnemonic)
+            if (normalizeInsn(actualBase) != normalizeInsn(gp.mnemonic))
                 return false;
             {
-                std::string expectedPrefix = gp.fixedOps + ",";
-                if (actualOps.size() < expectedPrefix.size())
+                std::string expectedPrefix = normalizeInsn(gp.fixedOps) + ",";
+                std::string actualOpsNorm  = normalizeInsn(actualOps);
+                if (actualOpsNorm.size() < expectedPrefix.size())
                     return false;
-                if (actualOps.substr(0, expectedPrefix.size()) != expectedPrefix)
+                if (actualOpsNorm.substr(0, expectedPrefix.size()) != expectedPrefix)
                     return false;
             }
             break;
@@ -768,12 +818,27 @@ static bool resolvePattern(const std::string& raw,
 
             case MatchType::Exact: {
                 auto pit = INSN_MAP.find(partLo);
-                if (pit == INSN_MAP.end()) {
-                    logErr("Unknown instruction '" + part + "' in gadget.");
-                    ok = false;
-                } else {
+                if (pit != INSN_MAP.end()) {
                     for (uint8_t byte : pit->second)
                         pushExact(byte);
+                } else {
+                    // Fallback: auto-ensamblar con el ensamblador de x64dbg
+                    unsigned char dest[16] = {0};
+                    int  asmSize = 0;
+                    char error[256] = {0};
+                    bool asmOk = Script::Assembler::AssembleEx(
+                        0, dest, &asmSize, partLo.c_str(), error);
+                    if (!asmOk || asmSize <= 0) {
+                        std::string errMsg = "Unknown instruction '" + part +
+                                             "' (assembly failed";
+                        if (error[0]) errMsg += ": " + std::string(error);
+                        errMsg += ").";
+                        logErr(errMsg);
+                        ok = false;
+                    } else {
+                        for (int k = 0; k < asmSize; ++k)
+                            pushExact(dest[k]);
+                    }
                 }
                 break;
             }
@@ -949,6 +1014,62 @@ static bool containsBadChars(const uint8_t* buf, size_t len,
     return false;
 }
 
+static duint searchFirstValidHit(
+    const uint8_t* buf, size_t bufLen, duint baseAddr,
+    const std::vector<PatternByte>& pattern,
+    const std::vector<GadgetPart>&  gadgetParts,
+    const std::vector<uint8_t>&     badChars,
+    const std::vector<std::string>& permFilters,
+    std::string& outPerms,
+    bool& found)
+{
+    found = false;
+    outPerms.clear();
+    if (pattern.empty() || bufLen < pattern.size()) return 0;
+
+    for (size_t i = 0; i <= bufLen - pattern.size(); ++i) {
+        // 1) byte-match con wildcards
+        bool match = true;
+        for (size_t j = 0; j < pattern.size(); ++j) {
+            const PatternByte& pb = pattern[j];
+            uint8_t b = buf[i + j];
+            if (pb.wildcard) {
+                if (pb.hasRange && (b < pb.rangeMin || b > pb.rangeMax)) { match = false; break; }
+            } else if (b != pb.value) { match = false; break; }
+        }
+        if (!match) continue;
+
+        duint addr = baseAddr + (duint)i;
+        size_t matchLen = 0;
+
+        // 2) validación gadget
+        if (!gadgetParts.empty()) {
+            if (!validateGadget(addr, gadgetParts, &matchLen)) continue;
+        } else {
+            matchLen = pattern.size();
+        }
+
+        // 3) badchars
+        if (!badChars.empty() && containsBadChars(buf + i, matchLen, badChars))
+            continue;
+
+        // 4) permisos
+        std::string perms = getPagePermissions(addr);
+        if (!permFilters.empty()) {
+            bool ok = false;
+            for (auto& p : permFilters) if (perms == p) { ok = true; break; }
+            if (!ok) continue;
+        }
+
+        found    = true;
+        outPerms = perms;
+        return addr;
+    }
+    return 0;
+}
+
+
+
 static std::vector<ModInfo> getLoadedModules() {
     std::vector<ModInfo> mods;
     BridgeList<Script::Module::ModuleInfo> list;
@@ -1006,10 +1127,20 @@ static void printHelp() {
         "  erc++ -SearchModules, <pattern>, -Modules, <list>[, <flag>...]\n"
         "    Same as SearchMemory but restricted to specific modules.\n"
         "    <list> accepts wildcards: 'ep*.dll', '*user*', 'nt?ll.dll'\n\n"
+        "  erc++ -SearchMemory,  -Query, <file>[, <flag>...]\n"
+        "  erc++ -SearchModules, -Query, <file>, -Modules, <list>[, <flag>...]\n"
+        "    One pattern per line; '#' for comments. For each line, returns\n"
+        "    the FIRST hit (or NOT FOUND), one result per input line.\n"
+        "    All filters apply: -Modules (glob), -ASLR/-SafeSEH/-DEP/-Rebase,\n"
+        "    -b, -RX/-RWX/..., -FilterRegex (filters the PATTERN LINES).\n\n"
         "  erc++ --Pattern, c, <length>\n"
         "    Generate a unique cyclic pattern (ASCII + hex).\n\n"
         "  erc++ --Pattern, o, <value>\n"
         "    Find offset of <value> in the last generated pattern.\n\n"
+        "  erc++ -ListModules[, <flag>...]\n"
+        "    List loaded modules with PE flags and current page permissions.\n"
+        "    Accepts: -Modules (glob), -ASLR/-SafeSEH/-DEP/-Rebase,\n"
+        "             -FilterRegex <pat>, and page-perm filters (-RX, -RWX, …).\n\n"
         "  erc++ -help\n"
         "    Show this message.\n\n"
         "Patterns:\n"
@@ -1042,27 +1173,18 @@ static void printHelp() {
 	"  erc++ -analyze, -b, \"00 0A\"\n"
         "  erc++ -SearchMemory, \"pop ?; pop ?; ret\", -FilterRegex, \"jmp\"\n"
         "  erc++ -SearchModules, \"FF E4\", -Modules, ep*.dll, -FilterRegex, \"^epg\"\n"
+	"  erc++ -ListModules\n"
+        "  erc++ -SearchModules, -Query, gadgets.txt, -Modules, epg.dll, -b, -RX\n"
+        "  erc++ -SearchMemory, -Query, gadgets.txt, -ASLR, -SafeSEH\n"
+        "  erc++ -Query, gadgets.txt, -Modules, ep*.dll\n"
 	"\n"
     );
 }
 
 
-static SearchArgs parseArgv(int argc, char* argv[], int start) {
-    SearchArgs sa;
-    if (start >= argc) return sa;
-
-    std::string pat;
-    int i = start;
-    for (; i < argc; ++i) {
-        std::string tok(argv[i]);
-        if (!tok.empty() && tok[0] == '-') break;
-        if (!pat.empty()) pat += ' ';
-        pat += tok;
-    }
-    if (pat.empty()) { logErr("No pattern specified."); return sa; }
-    sa.pattern = pat;
-
-    for (; i < argc; ++i) {
+// ─── parsea SOLO los flags (a partir de argv[start]) ────────────────────────
+static bool parseFlags(SearchArgs& sa, int argc, char* argv[], int start) {
+    for (int i = start; i < argc; ++i) {
         std::string lo = toLower(std::string(argv[i]));
         if      (lo == "-aslr")    sa.filterASLR    = true;
         else if (lo == "-safeseh") sa.filterSafeSEH = true;
@@ -1079,35 +1201,31 @@ static SearchArgs parseArgv(int argc, char* argv[], int start) {
             }
             if (modList.empty()) {
                 logErr("-Modules requires a module list.");
-                return sa;
+                return false;
             }
             std::istringstream mss(modList);
             std::string m;
             while (std::getline(mss, m, ',')) {
-                // x64dbg solo elimina comillas dobles; los usuarios escriben
-                // a veces 'mod.dll' con comillas simples. Las limpiamos aquí.
                 size_t a = m.find_first_not_of(" \t'\"");
                 size_t b = m.find_last_not_of(" \t'\"");
                 if (a == std::string::npos) continue;
                 m = m.substr(a, b - a + 1);
                 if (!m.empty()) sa.modules.push_back(toLower(m));
             }
-        } 
+        }
         else if (lo == "-b" || lo == "-badchars") {
             std::vector<uint8_t> badBytes;
             if (i + 1 < argc) {
                 std::string next(argv[i + 1]);
-                // Strip quotes (single or double)
                 size_t a = next.find_first_not_of(" \t'\"");
                 size_t b = next.find_last_not_of(" \t'\"");
                 if (a != std::string::npos)
                     next = next.substr(a, b - a + 1);
-
                 if (!next.empty() && next[0] != '-') {
                     ++i;
                     if (!hexToBytes(next, badBytes)) {
                         logErr("-b invalid byte list: " + next);
-                        return sa;
+                        return false;
                     }
                 }
             }
@@ -1115,52 +1233,381 @@ static SearchArgs parseArgv(int argc, char* argv[], int start) {
                 badBytes = { 0x00, 0x0A, 0x0D, 0x1A };
             sa.badChars = badBytes;
         }
-	else if (lo == "-filterregex" || lo == "-regex") {
+        else if (lo == "-filterregex" || lo == "-regex") {
             if (i + 1 >= argc) {
                 logErr("-FilterRegex requires a pattern");
-                return sa;
+                return false;
             }
             ++i;
             std::string next(argv[i]);
-            // Quitar comillas simples o dobles que x64dbg no elimina
             size_t a = next.find_first_not_of(" \t'\"");
             size_t b = next.find_last_not_of(" \t'\"");
             if (a != std::string::npos)
                 next = next.substr(a, b - a + 1);
             if (next.empty()) {
                 logErr("-FilterRegex pattern is empty");
-                return sa;
+                return false;
             }
             sa.filterRegex    = next;
             sa.hasFilterRegex = true;
         }
+        else if (lo == "-query" || lo == "-q") {
+            if (i + 1 >= argc) {
+                logErr("-Query requires a file path");
+                return false;
+            }
+            ++i;
+            std::string next(argv[i]);
+            size_t a = next.find_first_not_of(" \t'\"");
+            size_t b = next.find_last_not_of(" \t'\"");
+            if (a != std::string::npos)
+                next = next.substr(a, b - a + 1);
+            if (next.empty()) {
+                logErr("-Query file path is empty");
+                return false;
+            }
+            sa.queryFile = next;
+            sa.hasQuery  = true;
+        }
         else {
-            // Intentar parsear como filtro de permisos: -R, -RW, -RX, -RWX, -X, -W, ...
+            // Filtro de permisos: -R, -RW, -RX, -RWX, -X, -W, ...
             std::string permSpec;
             bool isPerm = false;
-            if (lo.size() >= 2 && lo[0] == '-') {
+            if (lo.size() >= 2 && lo[0] == '-')
                 isPerm = parsePermSpec(lo.substr(1), permSpec);
-            }
             if (!isPerm) {
                 logErr("Unknown flag '" + std::string(argv[i]) + "'. Try erc++ -help.");
-                return sa;
+                return false;
             }
             sa.permFilters.push_back(permSpec);
         }
     }
+    return true;
+}
+
+// ─── parsea patrón + flags (SearchMemory / SearchModules) ───────────────────
+static SearchArgs parseArgv(int argc, char* argv[], int start) {
+    SearchArgs sa;
+    if (start >= argc) return sa;
+
+    std::string pat;
+    int i = start;
+    for (; i < argc; ++i) {
+        std::string tok(argv[i]);
+        if (!tok.empty() && tok[0] == '-') break;
+        if (!pat.empty()) pat += ' ';
+        pat += tok;
+    }
+    sa.pattern = pat;   // puede quedar vacío si hay -Query
+
+    if (!parseFlags(sa, argc, argv, i)) return sa;
+
+    // Se necesita al menos uno de: patrón o -Query
+    if (sa.pattern.empty() && !sa.hasQuery) {
+        logErr("No pattern specified and no -Query file provided.");
+        return sa;
+    }
+
     sa.valid = true;
     return sa;
 }
 
-// ─── format address ───────────────────────────────────────────────────────────
-static std::string fmtAddr(duint addr) {
-    std::ostringstream ss;
-#ifdef _WIN64
-    ss << "0x" << std::uppercase << std::hex << std::setw(16) << std::setfill('0') << addr;
-#else
-    ss << "0x" << std::uppercase << std::hex << std::setw(8)  << std::setfill('0') << addr;
-#endif
-    return ss.str();
+// ─── -ListModules ───────────────────────────────────────────────────────────
+static void doListModules(const SearchArgs& sa) {
+    // Regex opcional (útil para filtrar por nombre/path)
+    std::regex regexFilter;
+    bool useRegex = false;
+    if (sa.hasFilterRegex) {
+        try {
+            regexFilter = std::regex(sa.filterRegex, std::regex::icase);
+            useRegex    = true;
+        } catch (const std::regex_error& e) {
+            logErr("Invalid regex '" + sa.filterRegex + "': " + e.what());
+            return;
+        }
+    }
+
+    // Descripción de filtros (mismo formato que en doSearch)
+    std::string filterDesc;
+    if (sa.filterASLR)    filterDesc += " -ASLR";
+    if (sa.filterSafeSEH) filterDesc += " -SafeSEH";
+    if (sa.filterDEP)     filterDesc += " -DEP";
+    if (sa.filterRebase)  filterDesc += " -Rebase";
+    if (useRegex)         filterDesc += " -Regex[" + sa.filterRegex + "]";
+    if (!sa.permFilters.empty()) {
+        std::string disp;
+        for (size_t i = 0; i < sa.permFilters.size(); ++i) {
+            if (i > 0) disp += ",";
+            std::string d = sa.permFilters[i];
+            while (!d.empty() && d.front() == '-') d.erase(0, 1);
+            while (!d.empty() && d.back()  == '-') d.pop_back();
+            if (d.empty()) d = "---";
+            disp += d;
+        }
+        filterDesc += " -Perms[" + disp + "]";
+    }
+    if (filterDesc.empty()) filterDesc = " (no filters)";
+
+    _plugin_logprintf("[erc++] Listing modules%s\n", filterDesc.c_str());
+
+    auto mods = getLoadedModules();
+    if (mods.empty()) {
+        logErr("Could not enumerate modules. Is a process attached?");
+        return;
+    }
+
+    // Cabecera de columnas
+    _plugin_logprintf("[erc++] %-18s  %-10s  %-24s  %-5s  %-4s %-4s %-4s %-4s\n",
+        "ADDRESS", "SIZE", "MODULE", "PERM", "ASLR", "SSEH", "DEP", "RBR");
+    _plugin_logprintf("[erc++] "
+        "──────────────────────────────────────────────────────────────────────────\n");
+
+    int shown    = 0;
+    int filtered = 0;
+
+    for (auto& mod : mods) {
+        // 1) Filtro por lista de módulos (glob)
+        if (!sa.modules.empty()) {
+            bool found = false;
+            for (auto& wanted : sa.modules)
+                if (matchModulePattern(mod, wanted)) { found = true; break; }
+            if (!found) { ++filtered; continue; }
+        }
+
+        // 2) Filtros PE
+        ModuleFlags flags = getModuleFlags(mod.path);
+        if (sa.filterASLR    && flags.aslr)    { ++filtered; continue; }
+        if (sa.filterSafeSEH && flags.safeseh) { ++filtered; continue; }
+        if (sa.filterDEP     && flags.dep)     { ++filtered; continue; }
+        if (sa.filterRebase  && flags.rebase)  { ++filtered; continue; }
+
+        // 3) Filtro por permisos de la primera página
+        std::string perms = getPagePermissions(mod.base);
+        if (!sa.permFilters.empty()) {
+            bool match = false;
+            for (auto& p : sa.permFilters)
+                if (perms == p) { match = true; break; }
+            if (!match) { ++filtered; continue; }
+        }
+
+        // 4) Filtro regex sobre "name path"
+        if (useRegex) {
+            std::string hay = mod.name + " " + mod.path;
+            if (!std::regex_search(hay, regexFilter)) { ++filtered; continue; }
+        }
+
+        // Formateo
+        char sizeBuf[32];
+        sprintf_s(sizeBuf, "0x%08llX", (unsigned long long)mod.size);
+
+        std::string nm = mod.name;
+        if (nm.size() > 24) nm = nm.substr(0, 21) + "...";
+
+        _plugin_logprintf("[erc++] %-18s  %-10s  %-24s  [%s]  %-4s %-4s %-4s %-4s\n",
+            fmtAddr(mod.base).c_str(),
+            sizeBuf,
+            nm.c_str(),
+            perms.c_str(),
+            flags.aslr     ? "yes" : "no",
+            flags.safeseh  ? "yes" : "no",
+            flags.dep      ? "yes" : "no",
+            flags.rebase   ? "yes" : "no");
+        ++shown;
+    }
+
+    _plugin_logprintf("[erc++] "
+        "──────────────────────────────────────────────────────────────────────────\n");
+    _plugin_logprintf("[erc++] %d module(s) shown  |  %d filtered out\n",
+        shown, filtered);
+}
+
+static void doQuerySearch(const SearchArgs& sa) {
+    // 1) Abrir fichero
+    std::ifstream f(sa.queryFile);
+    if (!f.is_open()) {
+        logErr("Cannot open query file: " + sa.queryFile);
+        return;
+    }
+
+    // 2) Regex (filtra LÍNEAS de patrón, no hits)
+    std::regex regexFilter;
+    bool useRegex = false;
+    if (sa.hasFilterRegex) {
+        try {
+            regexFilter = std::regex(sa.filterRegex, std::regex::icase);
+            useRegex    = true;
+        } catch (const std::regex_error& e) {
+            logErr("Invalid regex '" + sa.filterRegex + "': " + e.what());
+            return;
+        }
+    }
+
+    // 3) Módulos pre-filtrados por -Modules (una vez)
+    auto allMods = getLoadedModules();
+    if (allMods.empty()) {
+        logErr("Could not enumerate modules. Is a process attached?");
+        return;
+    }
+
+    std::vector<ModInfo> mods;
+    for (auto& m : allMods) {
+        if (!sa.modules.empty()) {
+            bool found = false;
+            for (auto& w : sa.modules)
+                if (matchModulePattern(m, w)) { found = true; break; }
+            if (!found) continue;
+        }
+        mods.push_back(m);
+    }
+    if (mods.empty()) {
+        logErr("No modules match the -Modules filter.");
+        return;
+    }
+
+    // 4) Cabecera
+    std::string filterDesc;
+    if (!sa.modules.empty()) {
+        filterDesc += " -Modules[";
+        for (size_t i = 0; i < sa.modules.size(); ++i) {
+            if (i > 0) filterDesc += ",";
+            filterDesc += sa.modules[i];
+        }
+        filterDesc += "]";
+    }
+    if (sa.filterASLR)    filterDesc += " -ASLR";
+    if (sa.filterSafeSEH) filterDesc += " -SafeSEH";
+    if (sa.filterDEP)     filterDesc += " -DEP";
+    if (sa.filterRebase)  filterDesc += " -Rebase";
+    if (useRegex)         filterDesc += " -Regex[" + sa.filterRegex + "]";
+    if (!sa.permFilters.empty()) {
+        filterDesc += " -Perms[";
+        for (size_t i = 0; i < sa.permFilters.size(); ++i) {
+            if (i > 0) filterDesc += ",";
+            std::string d = sa.permFilters[i];
+            while (!d.empty() && d.front() == '-') d.erase(0, 1);
+            while (!d.empty() && d.back()  == '-') d.pop_back();
+            if (d.empty()) d = "---";
+            filterDesc += d;
+        }
+        filterDesc += "]";
+    }
+    if (!sa.badChars.empty()) {
+        filterDesc += " -b[";
+        for (uint8_t bc : sa.badChars) {
+            char bb[4]; sprintf_s(bb, "%02X ", bc); filterDesc += bb;
+        }
+        filterDesc.pop_back();
+        filterDesc += "]";
+    }
+    if (filterDesc.empty()) filterDesc = " (no filters)";
+
+    _plugin_logprintf("[erc++] Query search: %s%s\n",
+                      sa.queryFile.c_str(), filterDesc.c_str());
+
+    // 5) Cachear módulos: flags + buffer leídos una sola vez
+    struct ModCache {
+        ModInfo              info;
+        ModuleFlags          flags;
+        std::vector<uint8_t> buf;
+        SIZE_T               bytesRead = 0;
+        bool                 active    = true;
+    };
+    std::vector<ModCache> caches;
+    caches.reserve(mods.size());
+    for (auto& m : mods) {
+        ModCache c;
+        c.info  = m;
+        c.flags = getModuleFlags(m.path);
+
+        if (sa.filterASLR    && c.flags.aslr)    c.active = false;
+        if (sa.filterSafeSEH && c.flags.safeseh) c.active = false;
+        if (sa.filterDEP     && c.flags.dep)     c.active = false;
+        if (sa.filterRebase  && c.flags.rebase)  c.active = false;
+
+        if (c.active) {
+            c.buf.resize(m.size);
+            if (!ReadProcessMemory(DbgGetProcessHandle(),
+                                   reinterpret_cast<LPCVOID>(m.base),
+                                   c.buf.data(), m.size, &c.bytesRead)
+                || c.bytesRead == 0) {
+                c.active = false;
+            }
+        }
+        caches.push_back(std::move(c));
+    }
+
+    // 6) Procesar líneas
+    std::string line;
+    int total = 0, foundCount = 0, skippedCount = 0, invalidCount = 0;
+    bool firstLine = true;
+
+    while (std::getline(f, line)) {
+        // BOM UTF-8 en la primera línea
+        if (firstLine && line.size() >= 3 &&
+            (unsigned char)line[0] == 0xEF &&
+            (unsigned char)line[1] == 0xBB &&
+            (unsigned char)line[2] == 0xBF)
+            line = line.substr(3);
+        firstLine = false;
+
+        // Trim
+        size_t a = line.find_first_not_of(" \t\r\n");
+        size_t b = line.find_last_not_of(" \t\r\n");
+        if (a == std::string::npos) continue;
+        line = line.substr(a, b - a + 1);
+        if (line.empty() || line[0] == '#') continue;
+
+        ++total;
+
+        // Pre-filtro: regex sobre la línea de patrón
+        if (useRegex && !std::regex_search(line, regexFilter)) {
+            ++skippedCount;
+            continue;
+        }
+
+        // Resolver patrón
+        std::vector<PatternByte> pat;
+        std::vector<GadgetPart>  gadgetParts;
+        if (!resolvePattern(line, pat, gadgetParts)) {
+            _plugin_logprintf("[erc++] \"%s\": INVALID PATTERN\n", line.c_str());
+            ++invalidCount;
+            continue;
+        }
+
+        // Buscar en módulos, parando en el primer hit válido
+        duint       foundAddr = 0;
+        std::string foundMod, foundPerms;
+
+        for (auto& c : caches) {
+            if (!c.active) continue;
+            bool hit = false;
+            duint addr = searchFirstValidHit(
+                c.buf.data(), c.bytesRead, c.info.base,
+                pat, gadgetParts, sa.badChars, sa.permFilters,
+                foundPerms, hit);
+            if (hit) {
+                foundAddr = addr;
+                foundMod  = c.info.name;
+                break;
+            }
+        }
+
+        if (foundAddr) {
+            _plugin_logprintf("[erc++] \"%s\": %s  [%s %s]\n",
+                              line.c_str(),
+                              fmtAddr(foundAddr).c_str(),
+                              foundMod.c_str(),
+                              foundPerms.c_str());
+            ++foundCount;
+        } else {
+            _plugin_logprintf("[erc++] \"%s\": NOT FOUND\n", line.c_str());
+        }
+    }
+
+    _plugin_logprintf("[erc++] ────────────────────────────────\n");
+    _plugin_logprintf("[erc++] Query done: %d line(s), %d found, %d not-found, %d invalid, %d skipped by regex\n",
+                      total, foundCount, total - foundCount - invalidCount - skippedCount,
+                      invalidCount, skippedCount);
 }
 
 // ─── core search ──────────────────────────────────────────────────────────────
@@ -1405,11 +1852,6 @@ static bool cbCommand(int argc, char* argv[]) {
     if (subcmd == "-searchmemory" || subcmd == "-searchmodules") {
         bool modulesOnly = (subcmd == "-searchmodules");
 
-        if (tokens.size() < 2) {
-            logErr("No pattern specified.");
-            return true;
-        }
-
         std::vector<const char*> targv;
         for (size_t i = 1; i < tokens.size(); ++i)
             targv.push_back(tokens[i].c_str());
@@ -1417,12 +1859,62 @@ static bool cbCommand(int argc, char* argv[]) {
         SearchArgs sa = parseArgv((int)targv.size(), (char**)targv.data(), 0);
         if (!sa.valid) return true;
 
+        if (sa.hasQuery) {
+            if (modulesOnly && sa.modules.empty()) {
+                logErr("-SearchModules -Query requires -Modules \"...\"");
+                return true;
+            }
+            doQuerySearch(sa);
+            return true;
+        }
+
+        if (sa.pattern.empty()) {
+            logErr("No pattern specified.");
+            return true;
+        }
         if (modulesOnly && sa.modules.empty()) {
             logErr("-SearchModules requires -Modules \"mod1.dll,mod2.dll,...\"");
             return true;
         }
 
         doSearch(sa, modulesOnly);
+        return true;
+    }
+
+    if (subcmd == "-query" || subcmd == "--query") {
+        SearchArgs sa;
+
+        // Re-inyectamos "-Query" delante para que parseFlags lo procese
+        // como un flag normal y trate el siguiente token como la ruta.
+        std::vector<const char*> targv;
+        targv.push_back("-Query");
+        for (size_t i = 1; i < tokens.size(); ++i)
+            targv.push_back(tokens[i].c_str());
+
+        if (!parseFlags(sa, (int)targv.size(), (char**)targv.data(), 0))
+            return true;
+
+        if (!sa.hasQuery || sa.queryFile.empty()) {
+            logErr("-Query requires a file path");
+            return true;
+        }
+
+        doQuerySearch(sa);
+        return true;
+    }
+
+    if (subcmd == "-listmodules" || subcmd == "--listmodules") {
+        SearchArgs sa;
+
+        // Reutilizamos parseFlags a partir de tokens[1..]
+        std::vector<const char*> targv;
+        for (size_t i = 1; i < tokens.size(); ++i)
+            targv.push_back(tokens[i].c_str());
+
+        if (!parseFlags(sa, (int)targv.size(), (char**)targv.data(), 0))
+            return true;
+
+        doListModules(sa);
         return true;
     }
 
