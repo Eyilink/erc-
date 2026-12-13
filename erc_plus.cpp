@@ -12,7 +12,7 @@
  *      erc_plus.cpp /Fe:erc_plus.dp32 /link /DEF:erc_plus.def
  *      pluginsdk\x32dbg.lib pluginsdk\x32bridge.lib
  */
-
+#define ZYDIS_STATIC_BUILD
 #include "pluginsdk/_plugins.h"
 #include "pluginsdk/_scriptapi_module.h"
 #include "pluginsdk/_scriptapi_memory.h"
@@ -20,7 +20,8 @@
 #include "pluginsdk/bridgemain.h"
 #include <fstream>
 #include "pluginsdk/_scriptapi_assembler.h"
-
+#include <cstdio>
+#include <cstdarg>
 #include <windows.h>
 #include <psapi.h>
 #include <string>
@@ -32,12 +33,18 @@
 #include <unordered_map>
 #include <regex>
 
+
+#include <Zydis/Zydis.h>
+
 #pragma comment(lib, "psapi.lib")
 
 // ─── plugin metadata ────────────────────────────────────────────────────────
 #define PLUGIN_NAME    "erc++"
 #define PLUGIN_VERSION 1
 static int g_pluginHandle = 0;
+
+// ─── Debug ──────────────────────────────────────────────────────────────
+#define ERC_DEBUG 0   // 1 = logging a %TEMP%\erc_debug.log, 0 = off
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 static std::string toLower(std::string s) {
@@ -102,6 +109,8 @@ static const std::unordered_map<std::string, std::vector<uint8_t>> INSN_MAP = {
 static std::string g_lastPattern;
 static int         g_lastPatternSize = 0;
 
+static int g_zydisDbgCount = 0;
+
 struct SearchArgs {
     std::string              pattern;
     bool                     filterASLR    = false;
@@ -116,6 +125,7 @@ struct SearchArgs {
     bool                     hasFilterRegex = false;
     std::string              queryFile;
     bool                     hasQuery      = false;
+    bool badCharsAddrOnly = false;   // -baddr
 };
 
 // ─── get loaded modules ───────────────────────────────────────────────────────
@@ -126,6 +136,92 @@ struct ModInfo {
     std::string path;
 };
 
+
+static ZydisDecoder    g_decoder;
+static ZydisFormatter  g_formatter;
+static bool            g_zydisReady = false;
+// ─── Debug file logging ─────────────────────────────────────────────────────
+#if ERC_DEBUG
+static FILE* g_dbgFile  = nullptr;
+static int   g_dbgCount = 0;
+static const int kDbgMaxLines = 100000;  // tope de seguridad
+
+static void dbgOpen() {
+    if (g_dbgFile) return;
+    char path[MAX_PATH];
+    GetTempPathA(MAX_PATH, path);
+    strcat_s(path, "erc_debug.log");
+    fopen_s(&g_dbgFile, path, "w");        // trunca el fichero
+    g_dbgCount = 0;
+    if (g_dbgFile)
+        fprintf(g_dbgFile, "# erc++ debug log (offset | part | raw | norm | pat)\n");
+}
+
+static void dbgClose() {
+    if (!g_dbgFile) return;
+    fprintf(g_dbgFile, "# total mismatches: %d\n", g_dbgCount);
+    fclose(g_dbgFile);
+    g_dbgFile = nullptr;
+}
+
+static void dbgLog(const char* fmt, ...) {
+    if (!g_dbgFile) return;
+    if (g_dbgCount >= kDbgMaxLines) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_dbgFile, fmt, ap);
+    va_end(ap);
+    ++g_dbgCount;
+}
+#else
+static void dbgOpen()  {}
+static void dbgClose() {}
+static void dbgLog(const char*, ...) {}
+#endif
+
+static void initZydis() {
+    if (g_zydisReady) return;
+#ifdef _WIN64
+    ZydisDecoderInit(&g_decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+#else
+    ZydisDecoderInit(&g_decoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+#endif
+    ZydisFormatterInit(&g_formatter, ZYDIS_FORMATTER_STYLE_INTEL);
+
+    // ★ Igualar el formato al de x64dbg: siempre mostrar "dword ptr"
+    //   (sin esto, Zydis omite el size cuando es deducible del operando)
+    ZydisFormatterSetProperty(&g_formatter,
+        ZYDIS_FORMATTER_PROP_FORCE_SIZE, ZYAN_TRUE);    // ✅ v4
+
+    g_zydisReady = true;
+}
+
+static bool zydisDisasm(duint addr, const uint8_t* data, size_t dataLen,
+                        std::string& outText, size_t& outLen)
+{
+    initZydis();
+
+    ZydisDecodedInstruction insn;
+    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
+
+    // Zydis v4: ZydisDecoderDecodeFull NO tiene parámetro de flags
+    // (ZydisDecodingFlags fue eliminado antes de 4.0)
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(
+            &g_decoder, data, dataLen,
+            &insn, operands)))
+        return false;
+
+    char buffer[256];
+    // Zydis v4: FormatInstruction requiere operandos y operand_count
+    ZydisFormatterFormatInstruction(
+        &g_formatter, &insn,
+        operands, insn.operand_count_visible,
+        buffer, sizeof(buffer), addr, nullptr);
+
+    outText = buffer;
+    outLen  = insn.length;
+    return true;
+}
 
 // ─── format address ───────────────────────────────────────────────────────────
 static std::string fmtAddr(duint addr) {
@@ -656,10 +752,14 @@ static GadgetPart parseGadgetPart(const std::string& partLo) {
 }
 
 // ─── Normaliza texto de instrucción para comparación ────────────────────────
+// - lowercases
 // - quita prefijos de segmento redundantes (ds:, cs:, es:, ss:, fs:, gs:)
-// - colapsa espacios múltiples, trimea, lowercased (por comodidad)
+// - elimina TODOS los espacios alrededor de comas (", " == ",")
+// - colapsa espacios múltiples, trimea
 static std::string normalizeInsn(const std::string& insn) {
     std::string s = toLower(insn);
+
+    // 1) Quitar prefijos de segmento
     std::string out;
     size_t i = 0;
     while (i < s.size()) {
@@ -675,17 +775,81 @@ static std::string normalizeInsn(const std::string& insn) {
         out += s[i];
         ++i;
     }
+
+    // 2) Colapsar espacios Y eliminar los que rodean comas
     std::string clean;
     bool prevSpace = false;
-    for (char c : out) {
+    for (size_t k = 0; k < out.size(); ++k) {
+        char c = out[k];
         if (c == ' ' || c == '\t') {
-            if (!prevSpace) clean += ' ';
-            prevSpace = true;
+            // ¿espacio antes de coma? → saltar
+            size_t j = k + 1;
+            while (j < out.size() && (out[j] == ' ' || out[j] == '\t')) ++j;
+            if (j < out.size() && out[j] == ',') continue;
+
+            // ¿espacio justo después de coma? → saltar
+            if (!clean.empty() && clean.back() == ',') continue;
+
+            if (!prevSpace) { clean += ' '; prevSpace = true; }
         } else {
             clean += c;
             prevSpace = false;
         }
     }
+
+    // Convertir 0xN (N = 0-9) a N; 0xa-0xf se quedan como hex
+    std::string n;
+    n.reserve(clean.size());
+    for (size_t i = 0; i < clean.size(); ++i) {
+        if (clean[i] == '0' && i + 2 < clean.size() &&
+            (clean[i+1] == 'x' || clean[i+1] == 'X') &&
+            isxdigit((unsigned char)clean[i+2]) &&
+            (i + 3 >= clean.size() || !isxdigit((unsigned char)clean[i+3]))) {
+            char d = (char)tolower((unsigned char)clean[i+2]);
+            if (d >= '0' && d <= '9') { n += d; i += 2; continue; }
+        }
+        n += clean[i];
+    }
+    clean = n;
+
+    // 3) Normalizar hexadecimales pequeños a decimal, igual que hace x32dbg
+    //    0x00 → 0   0x01 → 1   ...   0x09 → 9
+    //    0x0A → 0x0A (sigue hex, ambiguo)   0x10 → 0x10   0x100 → 0x100
+    {
+        std::string n;
+        n.reserve(clean.size());
+        size_t i = 0;
+        while (i < clean.size()) {
+            if (i + 2 < clean.size() &&
+                clean[i] == '0' &&
+                (clean[i+1] == 'x' || clean[i+1] == 'X')) {
+                // Encontrar el final de los dígitos hex
+                size_t j = i + 2;
+                while (j < clean.size() && isxdigit((unsigned char)clean[j])) ++j;
+                std::string hex = clean.substr(i + 2, j - i - 2);
+                if (!hex.empty() && hex.size() <= 2) {
+                    unsigned long val = strtoul(hex.c_str(), nullptr, 16);
+                    if (val < 10) {
+                        // 0x00..0x09 → dígito decimal 0..9
+                        char buf[8];
+                        sprintf_s(buf, "%lu", val);
+                        n += buf;
+                        i = j;
+                        continue;
+                    }
+                }
+                // Cualquier otro valor: dejarlo tal cual (0x0A, 0x10, 0x100, ...)
+                n += clean.substr(i, j - i);
+                i = j;
+                continue;
+            }
+            n += clean[i];
+            ++i;
+        }
+        clean = std::move(n);
+    }
+
+    // 4) Trim
     size_t a = clean.find_first_not_of(' ');
     size_t b = clean.find_last_not_of(' ');
     if (a == std::string::npos) return "";
@@ -775,10 +939,19 @@ static bool validateGadget(duint address, const std::vector<GadgetPart>& parts, 
 }
 
 // ─── resolve pattern ─────────────────────────────────────────────────────────
+// Contrato:
+//   • Hex (FF E4 | FF ?? C3 | FFE4)      → llena `out`,            deja `gadgetParts` vacío
+//   • Mnemónico simple en INSN_MAP       → llena `out`,            deja `gadgetParts` vacío
+//   • Gadget multi-instrucción           → deja `out` VACÍO,       llena `gadgetParts`
+//   • Instrucción única NO en INSN_MAP   → deja `out` VACÍO,       llena `gadgetParts` (1 parte)
+// El caller DEBE distinguir out.empty() para elegir byte-scan vs Zydis scan.
 static bool resolvePattern(const std::string& raw,
                            std::vector<PatternByte>& out,
                            std::vector<GadgetPart>& gadgetParts)
 {
+    out.clear();
+    gadgetParts.clear();
+
     std::string lo = toLower(raw);
 
     // ';' siempre separa. '+' separa solo FUERA de corchetes,
@@ -797,19 +970,16 @@ static bool resolvePattern(const std::string& raw,
     auto pushExact = [&](uint8_t b) {
         out.push_back({b, false, false, 0x00, 0xFF});
     };
-    auto pushWildRange = [&](uint8_t mn, uint8_t mx) {
-        out.push_back({0x00, true, true, mn, mx});
-    };
     auto pushWildAny = [&]() {
         out.push_back({0x00, true, false, 0x00, 0xFF});
     };
+    // pushWildRange ELIMINADO: solo lo usaba "pop ?" al emitir bytes.
 
-        // ── Gadget multi-instrucción ─────────────────────────────────────────────
+    // ── Gadget multi-instrucción ─────────────────────────────────────────────
+    // Solo parseamos las partes; NO emitimos bytes.
+    // El caller detectará out.empty() && !gadgetParts.empty() → Zydis scan.
     if (s.find(';') != std::string::npos) {
         std::vector<GadgetPart> parts;
-        bool ok       = true;
-        bool emitting = true;   // true hasta que aparezca la 1ª parte variable
-
         std::istringstream iss(s);
         std::string part;
 
@@ -818,110 +988,27 @@ static bool resolvePattern(const std::string& raw,
             size_t b = part.find_last_not_of(" \t");
             if (a == std::string::npos) continue;
             part = part.substr(a, b - a + 1);
-            std::string partLo = toLower(part);
-
-            GadgetPart gp = parseGadgetPart(partLo);
-            parts.push_back(gp);
-
-            if (!emitting) continue;   // ya no emitimos más bytes
-
-            bool emitted = false;
-
-            switch (gp.type) {
-
-            case MatchType::Exact: {
-                auto pit = INSN_MAP.find(partLo);
-                if (pit != INSN_MAP.end()) {
-                    for (uint8_t byte : pit->second)
-                        pushExact(byte);
-                    emitted = true;
-                } else {
-                    unsigned char dest[16] = {0};
-                    int  asmSize = 0;
-                    char error[256] = {0};
-                    bool asmOk = Script::Assembler::AssembleEx(
-                        0, dest, &asmSize, partLo.c_str(), error);
-
-                    // Reintento sin prefijo de segmento
-                    if (!asmOk || asmSize <= 0) {
-                        std::string noSeg = partLo;
-                        static const char* segs[] = {"ds:","cs:","es:","ss:","fs:","gs:"};
-                        for (auto sp : segs) {
-                            size_t p;
-                            while ((p = noSeg.find(sp)) != std::string::npos)
-                                noSeg.erase(p, 3);
-                        }
-                        std::string tmp;
-                        bool prevSp = false;
-                        for (char c : noSeg) {
-                            if (c == ' ') { if (!prevSp) tmp += ' '; prevSp = true; }
-                            else          { tmp += c; prevSp = false; }
-                        }
-                        memset(dest, 0, sizeof(dest));
-                        asmSize = 0;
-                        error[0] = 0;
-                        asmOk = Script::Assembler::AssembleEx(
-                            0, dest, &asmSize, tmp.c_str(), error);
-                    }
-
-                    if (!asmOk || asmSize <= 0) {
-                        std::string errMsg = "Unknown instruction '" + part + "'";
-                        if (error[0]) errMsg += " (" + std::string(error) + ")";
-                        errMsg += ".";
-                        logErr(errMsg);
-                        ok = false;
-                    } else {
-                        for (int k = 0; k < asmSize; ++k)
-                            pushExact(dest[k]);
-                        emitted = true;
-                    }
-                }
-                break;
-            }
-
-            case MatchType::MnemOnly:
-                if (gp.mnemonic == "pop") {
-                    // pop reg = 1 byte en rango 0x58-0x5F
-                    pushWildRange(0x58, 0x5F);
-                    emitted = true;
-                }
-                // resto de mnemónicos: tamaño variable → no emitir
-                break;
-
-            case MatchType::MnemWithOps:
-            case MatchType::AnyInsn:
-                // Tamaño variable → no emitir
-                break;
-            }
-
-            if (!emitted) emitting = false;
-
-            if (!ok) break;
+            parts.push_back(parseGadgetPart(toLower(part)));
         }
 
-        // Validaciones finales
-        if (!ok || parts.empty()) return false;
-
+        if (parts.empty()) {
+            logErr("Empty gadget '" + raw + "'.");
+            return false;
+        }
         if (parts[0].type == MatchType::AnyInsn) {
             logErr("Gadget cannot start with '?': a concrete anchor is required.");
             return false;
         }
-        if (out.empty()) {
-            logErr("Gadget has no concrete instructions to anchor the search.");
-            return false;
-        }
 
-        gadgetParts = parts;
-        return true;
+        gadgetParts = std::move(parts);
+        return true;   // out queda vacío intencionadamente
     }
 
-
-    // ── Mnemónico simple ─────────────────────────────────────────────────────
+    // ── Mnemónico simple conocido → byte-scan ────────────────────────────────
     {
         auto it = INSN_MAP.find(lo);
         if (it != INSN_MAP.end()) {
             for (uint8_t b : it->second) pushExact(b);
-            gadgetParts.clear();
             return true;
         }
     }
@@ -951,7 +1038,6 @@ static bool resolvePattern(const std::string& raw,
         }
 
         if (looksHex && valid && !out.empty()) {
-            gadgetParts.clear();
             return true;
         }
         out.clear();
@@ -962,8 +1048,18 @@ static bool resolvePattern(const std::string& raw,
         std::vector<uint8_t> raw8;
         if (hexToBytes(raw, raw8)) {
             for (uint8_t b : raw8) pushExact(b);
-            gadgetParts.clear();
             return true;
+        }
+    }
+
+    // ── Fallback: instrucción única no listada → 1-part gadget (Zydis) ───────
+    // Cubre: "inc ecx", "fpatan", "mov eax, dword ptr [eax]", "ret 10", etc.
+    // Zydis decidirá si es válido; nosotros confiamos en él.
+    {
+        GadgetPart gp = parseGadgetPart(lo);
+        if (gp.type != MatchType::AnyInsn && !gp.mnemonic.empty()) {
+            gadgetParts.push_back(gp);
+            return true;   // out vacío → Zydis scan
         }
     }
 
@@ -1024,6 +1120,34 @@ static ModuleFlags getModuleFlags(const std::string& modPath) {
     return f;
 }
 
+// ─── Badchars detection ───────────────────────────────────────────────────
+static bool containsBadChars(const uint8_t* buf, size_t len,
+                             const std::vector<uint8_t>& bad)
+{
+    if (bad.empty()) return false;
+    for (size_t i = 0; i < len; ++i)
+        if (std::find(bad.begin(), bad.end(), buf[i]) != bad.end())
+            return true;
+    return false;
+}
+
+// ─── Address badchars check (arch-aware) ────────────────────────────────────
+// Comprueba los bytes little-endian de 'addr' que acaban en el payload al
+// escribir la dirección de retorno:
+//   .dp32 (x86): sizeof(duint)=4  →  pack('<I', addr)
+//   .dp64 (x64): sizeof(duint)=8  →  pack('<Q', addr)
+// El tamaño se fija al compilar: no hay flag, no hay configuración.
+static bool addrContainsBadChars(duint addr, const std::vector<uint8_t>& bad) {
+    if (bad.empty()) return false;
+
+    const size_t n = sizeof(duint);
+    uint8_t bytes[sizeof(duint)] = {0};
+    for (size_t k = 0; k < n; ++k)
+        bytes[k] = (uint8_t)((addr >> (8 * k)) & 0xFF);
+
+    return containsBadChars(bytes, n, bad);
+}
+
 // ─── search bytes in buffer ───────────────────────────────────────────────────
 static std::vector<duint> searchInBuffer(
     const uint8_t* buf, size_t bufLen, duint baseAddr,
@@ -1056,15 +1180,125 @@ static std::vector<duint> searchInBuffer(
     return hits;
 }
 
-// ─── Badchars detection ───────────────────────────────────────────────────
-static bool containsBadChars(const uint8_t* buf, size_t len,
-                             const std::vector<uint8_t>& bad)
-{
-    if (bad.empty()) return false;
-    for (size_t i = 0; i < len; ++i)
-        if (std::find(bad.begin(), bad.end(), buf[i]) != bad.end())
-            return true;
+// ─── Zydis helpers: matchesGadgetPart + zydisSearchHits ──────────────────────
+
+// Compara el texto normalizado de una instrucción con un GadgetPart.
+static bool matchesGadgetPart(const std::string& normText, const GadgetPart& gp) {
+    std::string actualBase, actualOps;
+    splitInstruction(normText, actualBase, actualOps);
+
+    switch (gp.type) {
+    case MatchType::Exact:
+        return normText == normalizeInsn(gp.mnemonic);
+
+    case MatchType::MnemOnly:
+        return actualBase == normalizeInsn(gp.mnemonic);
+
+    case MatchType::MnemWithOps: {
+        if (actualBase != normalizeInsn(gp.mnemonic)) return false;
+        std::string prefix = normalizeInsn(gp.fixedOps) + ",";
+        return actualOps.compare(0, prefix.size(), prefix) == 0;
+    }
+
+    case MatchType::AnyInsn:
+        return true;
+    }
     return false;
+}
+
+// Hit de la búsqueda Zydis: dirección + permisos de página.
+struct ZydisHit {
+    duint       addr;
+    std::string perms;
+};
+
+// Escanea el buffer byte-a-byte desensamblando con Zydis hasta 'maxHits' coincidencias.
+// Aplica los filtros de badchars y permisos.
+static std::vector<ZydisHit> zydisSearchHits(
+    const uint8_t* buf, size_t bufLen, duint baseAddr,
+    const std::vector<GadgetPart>&  parts,
+    const std::vector<uint8_t>&     badChars,
+    bool                            badCharsAddrOnly,
+    const std::vector<std::string>& permFilters,
+    size_t                          maxHits = (size_t)-1)
+{
+    std::vector<ZydisHit> result;
+    if (parts.empty() || bufLen == 0) return result;
+
+    for (size_t i = 0; i < bufLen && result.size() < maxHits; ++i) {
+        duint  addr  = baseAddr + (duint)i;
+        size_t off   = i;
+        bool   match = true;
+
+        size_t gpIdx = 0;
+        for (const auto& gp : parts) {
+            if (off >= bufLen) { match = false; break; }
+            std::string text; size_t insnLen;
+            if (!zydisDisasm(baseAddr + off, buf + off, bufLen - off, text, insnLen)) {
+                match = false; break;
+            }
+            std::string norm = normalizeInsn(text);
+            std::string pat  = normalizeInsn(gp.mnemonic);
+            if (!matchesGadgetPart(norm, gp)) {
+#if ERC_DEBUG
+                // ★ Solo loguear si el anchor ya matcheó (gpIdx >= 1)
+                if (gpIdx >= 1) {
+                    dbgLog("0x%08X | part[%zu] | raw='%s' | norm='%s' | pat='%s'\n",
+                           (unsigned)(baseAddr + off), gpIdx,
+                           text.c_str(), norm.c_str(), pat.c_str());
+                }
+#endif
+                match = false; break;
+            }
+            off += insnLen;
+            ++gpIdx;
+        }
+        if (!match) continue;
+
+        size_t matchLen = off - i;
+
+        // Filtro badchars (instrucción y/o dirección)
+        if (!badChars.empty()) {
+            if (!badCharsAddrOnly && containsBadChars(buf + i, matchLen, badChars))
+                continue;
+            if (addrContainsBadChars(addr, badChars))
+                continue;
+        }
+
+        // Filtro permisos
+        std::string perms = getPagePermissions(addr);
+        if (!permFilters.empty()) {
+            bool ok = false;
+            for (auto& p : permFilters) if (perms == p) { ok = true; break; }
+            if (!ok) continue;
+        }
+
+        result.push_back({ addr, perms });
+    }
+    return result;
+}
+
+// Variante que devuelve sólo el primer hit (uso en -Query).
+static duint zydisSearchFirstHit(
+    const uint8_t* buf, size_t bufLen, duint baseAddr,
+    const std::vector<GadgetPart>&  parts,
+    const std::vector<uint8_t>&     badChars,
+    bool                            badCharsAddrOnly,
+    const std::vector<std::string>& permFilters,
+    std::string& outPerms,
+    bool& found)
+{
+    found = false;
+    outPerms.clear();
+
+    auto hits = zydisSearchHits(buf, bufLen, baseAddr, parts,
+                                badChars, badCharsAddrOnly,
+                                permFilters, /*maxHits=*/1);
+    if (hits.empty()) return 0;
+
+    found    = true;
+    outPerms = hits[0].perms;
+    return hits[0].addr;
 }
 
 static duint searchFirstValidHit(
@@ -1072,6 +1306,7 @@ static duint searchFirstValidHit(
     const std::vector<PatternByte>& pattern,
     const std::vector<GadgetPart>&  gadgetParts,
     const std::vector<uint8_t>&     badChars,
+    bool                            badCharsAddrOnly,   // ← nuevo
     const std::vector<std::string>& permFilters,
     std::string& outPerms,
     bool& found)
@@ -1102,9 +1337,15 @@ static duint searchFirstValidHit(
             matchLen = pattern.size();
         }
 
-        // 3) badchars
-        if (!badChars.empty() && containsBadChars(buf + i, matchLen, badChars))
-            continue;
+        // 3) badchars — instrucción (opcional) Y dirección
+        if (!badChars.empty()) {
+            if (!badCharsAddrOnly) {
+                if (containsBadChars(buf + i, matchLen, badChars))
+                    continue;
+            }
+            if (addrContainsBadChars(addr, badChars))
+                continue;
+        }
 
         // 4) permisos
         std::string perms = getPagePermissions(addr);
@@ -1167,10 +1408,18 @@ static void printHelp() {
         "      -SafeSEH  exclude SafeSEH-enabled modules\n"
         "      -DEP      exclude DEP/NXCompat-enabled modules\n"
         "      -Rebase   exclude Rebase-enabled modules\n\n"
-        "      -b        exclude hits containing bad characters\n"
-        "                (default: 00 0A 0D 1A if no list given)\n"
-        "      -b, <hex> custom badchar list, e.g. \"00 0A 0D 1A\"\n"
-        "                or \"\\x00\\x0A\\x0D\\x1A\"\n\n"
+        "      -b        exclude hits whose instruction bytes OR whose\n"
+        "                address bytes contain a bad character.\n"
+        "                Address size follows the build automatically:\n"
+        "                   .dp32 (x86): 4 bytes  pack('<I', addr)\n"
+        "                   .dp64 (x64): 8 bytes  pack('<Q', addr)\n"
+        "                Default badchars: 00 0A 0D 1A.\n"
+        "      -b, <hex> custom badchar list\n"
+        "                e.g. \"00 0A 0D 1A\" or \"\\x00\\x0A\\x0D\\x1A\"\n\n"
+        "      -baddr    apply the badchar filter to the ADDRESS ONLY,\n"
+        "                ignoring the instruction bytes (they are already\n"
+        "                in memory and never go through the payload).\n"
+        "                Optional custom list:  -baddr, \"00 0A\"\n\n"
         "      -RWX      filtrar las paginas por permissiones\n"
         "      Combine with OR:  -RX -RWX  →  (R-X) or (RWX)\n\n"
         "      -FilterRegex <pat>  keep hits against <module>: <disasm> | <formatted_line>\n"
@@ -1285,6 +1534,28 @@ static bool parseFlags(SearchArgs& sa, int argc, char* argv[], int start) {
             if (badBytes.empty())
                 badBytes = { 0x00, 0x0A, 0x0D, 0x1A };
             sa.badChars = badBytes;
+        }
+        else if (lo == "-baddr" || lo == "-badcharsaddr") {
+            sa.badCharsAddrOnly = true;
+
+            // Lista custom opcional
+            std::vector<uint8_t> badBytes;
+            if (i + 1 < argc) {
+                std::string next(argv[i + 1]);
+                size_t a = next.find_first_not_of(" \t'\"");
+                size_t b = next.find_last_not_of(" \t'\"");
+                if (a != std::string::npos)
+                    next = next.substr(a, b - a + 1);
+                if (!next.empty() && next[0] != '-') {
+                    ++i;
+                    if (!hexToBytes(next, badBytes)) {
+                        logErr("-baddr invalid byte list: " + next);
+                        return false;
+                    }
+                }
+            }
+            if (!badBytes.empty())         sa.badChars = badBytes;
+            else if (sa.badChars.empty())  sa.badChars = { 0x00, 0x0A, 0x0D, 0x1A };
         }
         else if (lo == "-filterregex" || lo == "-regex") {
             if (i + 1 >= argc) {
@@ -1474,15 +1745,14 @@ static void doListModules(const SearchArgs& sa) {
         shown, filtered);
 }
 
+
 static void doQuerySearch(const SearchArgs& sa) {
-    // 1) Abrir fichero
     std::ifstream f(sa.queryFile);
     if (!f.is_open()) {
         logErr("Cannot open query file: " + sa.queryFile);
         return;
     }
 
-    // 2) Regex (filtra LÍNEAS de patrón, no hits)
     std::regex regexFilter;
     bool useRegex = false;
     if (sa.hasFilterRegex) {
@@ -1495,7 +1765,6 @@ static void doQuerySearch(const SearchArgs& sa) {
         }
     }
 
-    // 3) Módulos pre-filtrados por -Modules (una vez)
     auto allMods = getLoadedModules();
     if (allMods.empty()) {
         logErr("Could not enumerate modules. Is a process attached?");
@@ -1517,7 +1786,7 @@ static void doQuerySearch(const SearchArgs& sa) {
         return;
     }
 
-    // 4) Cabecera
+    // Cabecera
     std::string filterDesc;
     if (!sa.modules.empty()) {
         filterDesc += " -Modules[";
@@ -1545,7 +1814,7 @@ static void doQuerySearch(const SearchArgs& sa) {
         filterDesc += "]";
     }
     if (!sa.badChars.empty()) {
-        filterDesc += " -b[";
+        filterDesc += sa.badCharsAddrOnly ? " -baddr[" : " -b[";
         for (uint8_t bc : sa.badChars) {
             char bb[4]; sprintf_s(bb, "%02X ", bc); filterDesc += bb;
         }
@@ -1557,10 +1826,9 @@ static void doQuerySearch(const SearchArgs& sa) {
     _plugin_logprintf("[erc++] Query search: %s%s\n",
                       sa.queryFile.c_str(), filterDesc.c_str());
 
-    // 5) Cachear módulos: flags + buffer leídos una sola vez
+    // Cache módulos
     struct ModCache {
         ModInfo              info;
-        ModuleFlags          flags;
         std::vector<uint8_t> buf;
         SIZE_T               bytesRead = 0;
         bool                 active    = true;
@@ -1570,12 +1838,12 @@ static void doQuerySearch(const SearchArgs& sa) {
     for (auto& m : mods) {
         ModCache c;
         c.info  = m;
-        c.flags = getModuleFlags(m.path);
+        ModuleFlags flags = getModuleFlags(m.path);
 
-        if (sa.filterASLR    && c.flags.aslr)    c.active = false;
-        if (sa.filterSafeSEH && c.flags.safeseh) c.active = false;
-        if (sa.filterDEP     && c.flags.dep)     c.active = false;
-        if (sa.filterRebase  && c.flags.rebase)  c.active = false;
+        if (sa.filterASLR    && flags.aslr)    c.active = false;
+        if (sa.filterSafeSEH && flags.safeseh) c.active = false;
+        if (sa.filterDEP     && flags.dep)     c.active = false;
+        if (sa.filterRebase  && flags.rebase)  c.active = false;
 
         if (c.active) {
             c.buf.resize(m.size);
@@ -1589,13 +1857,11 @@ static void doQuerySearch(const SearchArgs& sa) {
         caches.push_back(std::move(c));
     }
 
-    // 6) Procesar líneas
     std::string line;
     int total = 0, foundCount = 0, skippedCount = 0, invalidCount = 0;
     bool firstLine = true;
 
     while (std::getline(f, line)) {
-        // BOM UTF-8 en la primera línea
         if (firstLine && line.size() >= 3 &&
             (unsigned char)line[0] == 0xEF &&
             (unsigned char)line[1] == 0xBB &&
@@ -1603,7 +1869,6 @@ static void doQuerySearch(const SearchArgs& sa) {
             line = line.substr(3);
         firstLine = false;
 
-        // Trim
         size_t a = line.find_first_not_of(" \t\r\n");
         size_t b = line.find_last_not_of(" \t\r\n");
         if (a == std::string::npos) continue;
@@ -1612,37 +1877,73 @@ static void doQuerySearch(const SearchArgs& sa) {
 
         ++total;
 
-        // Pre-filtro: regex sobre la línea de patrón
         if (useRegex && !std::regex_search(line, regexFilter)) {
             ++skippedCount;
             continue;
         }
 
-        // Resolver patrón
         std::vector<PatternByte> pat;
         std::vector<GadgetPart>  gadgetParts;
-        if (!resolvePattern(line, pat, gadgetParts)) {
+        if (!resolvePattern(line, pat, gadgetParts) ||
+            (pat.empty() && gadgetParts.empty())) {
             _plugin_logprintf("[erc++] \"%s\": INVALID PATTERN\n", line.c_str());
             ++invalidCount;
             continue;
         }
 
-        // Buscar en módulos, parando en el primer hit válido
-        duint       foundAddr = 0;
+        // ★ Distinguir modo
+        const bool zydisMode = pat.empty() && !gadgetParts.empty();
+
+        duint       foundAddr  = 0;
         std::string foundMod, foundPerms;
 
         for (auto& c : caches) {
             if (!c.active) continue;
-            bool hit = false;
-            duint addr = searchFirstValidHit(
-                c.buf.data(), c.bytesRead, c.info.base,
-                pat, gadgetParts, sa.badChars, sa.permFilters,
-                foundPerms, hit);
-            if (hit) {
-                foundAddr = addr;
-                foundMod  = c.info.name;
-                break;
+
+            if (zydisMode) {
+                // ── Zydis path (primer hit) ─────────────────────────────
+                bool hit = false;
+                duint addr = zydisSearchFirstHit(
+                    c.buf.data(), c.bytesRead, c.info.base,
+                    gadgetParts,
+                    sa.badChars, sa.badCharsAddrOnly,
+                    sa.permFilters,
+                    foundPerms, hit);
+                if (hit) {
+                    foundAddr = addr;
+                    foundMod  = c.info.name;
+                }
+            } else {
+                // ── Byte-scan path ──────────────────────────────────────
+                auto hits = searchInBuffer(c.buf.data(), c.bytesRead,
+                                           c.info.base, pat);
+                for (duint addr : hits) {
+                    size_t matchLen = pat.size();
+
+                    if (!sa.badChars.empty()) {
+                        size_t off = (size_t)(addr - c.info.base);
+                        if (off + matchLen > c.bytesRead) continue;
+                        if (!sa.badCharsAddrOnly &&
+                            containsBadChars(c.buf.data() + off, matchLen, sa.badChars))
+                            continue;
+                        if (addrContainsBadChars(addr, sa.badChars)) continue;
+                    }
+
+                    std::string perms = getPagePermissions(addr);
+                    if (!sa.permFilters.empty()) {
+                        bool ok = false;
+                        for (auto& p : sa.permFilters) if (perms == p) { ok = true; break; }
+                        if (!ok) continue;
+                    }
+
+                    foundAddr  = addr;
+                    foundMod   = c.info.name;
+                    foundPerms = perms;
+                    break;
+                }
             }
+
+            if (foundAddr) break;
         }
 
         if (foundAddr) {
@@ -1665,10 +1966,12 @@ static void doQuerySearch(const SearchArgs& sa) {
 
 // ─── core search ──────────────────────────────────────────────────────────────
 static void doSearch(const SearchArgs& sa, bool modulesOnly) {
+    (void)modulesOnly;
+    dbgOpen();
+
     std::vector<PatternByte> pat;
     std::vector<GadgetPart>  gadgetParts;
 
-    // Compilar el filtro de regex una sola vez (fuera del bucle)
     std::regex regexFilter;
     bool       useRegex = false;
     if (sa.hasFilterRegex) {
@@ -1683,31 +1986,20 @@ static void doSearch(const SearchArgs& sa, bool modulesOnly) {
 
     if (!resolvePattern(sa.pattern, pat, gadgetParts)) return;
 
-    // Build display string for the pattern
-    std::string patHex;
-    for (auto& pb : pat) {
-        if (pb.wildcard) {
-            if (pb.hasRange) {
-                char buf[16];
-                sprintf_s(buf, "[%02X-%02X] ", pb.rangeMin, pb.rangeMax);
-                patHex += buf;
-            } else {
-                patHex += "?? ";
-            }
-        } else {
-            char buf[4];
-            sprintf_s(buf, "%02X ", pb.value);
-            patHex += buf;
-        }
+    // ★ Distinguir: pat.empty() + gadgetParts NO vacío → Zydis scan
+    const bool zydisMode = pat.empty() && !gadgetParts.empty();
+    if (pat.empty() && gadgetParts.empty()) {
+        logErr("Pattern resolved to nothing.");
+        return;
     }
 
+    // Cabecera
     std::string filterDesc;
     if (sa.filterASLR)    filterDesc += " -ASLR";
     if (sa.filterSafeSEH) filterDesc += " -SafeSEH";
     if (sa.filterDEP)     filterDesc += " -DEP";
     if (sa.filterRebase)  filterDesc += " -Rebase";
-    if (useRegex)
-        filterDesc += " -Regex[" + sa.filterRegex + "]";
+    if (useRegex)         filterDesc += " -Regex[" + sa.filterRegex + "]";
     if (!sa.permFilters.empty()) {
         std::string disp;
         for (size_t i = 0; i < sa.permFilters.size(); ++i) {
@@ -1727,15 +2019,30 @@ static void doSearch(const SearchArgs& sa, bool modulesOnly) {
         for (uint8_t b : sa.badChars) {
             char bb[4]; sprintf_s(bb, "%02X ", b); bstr += bb;
         }
-        _plugin_logprintf("[erc++] BadChars: %s\n", bstr.c_str());
+        _plugin_logprintf("[erc++] BadChars%s: %s\n",
+            sa.badCharsAddrOnly ? " (addr only)" : "", bstr.c_str());
     }
 
-    _plugin_logprintf("[erc++] Searching for: %s [%s]%s\n",
-        sa.pattern.c_str(), patHex.c_str(), filterDesc.c_str());
-
-    if (!gadgetParts.empty())
-        _plugin_logprintf("[erc++] Gadget validation: ON (%zu instructions expected)\n",
-            gadgetParts.size());
+    if (zydisMode) {
+        // ★ Cabecera modo Zydis
+        _plugin_logprintf("[erc++] Searching for: %s [Zydis scan, %zu insn]%s\n",
+            sa.pattern.c_str(), gadgetParts.size(), filterDesc.c_str());
+    } else {
+        // ★ Cabecera modo byte-scan
+        std::string patHex;
+        for (auto& pb : pat) {
+            if (pb.wildcard) {
+                if (pb.hasRange) {
+                    char b[16]; sprintf_s(b, "[%02X-%02X] ", pb.rangeMin, pb.rangeMax);
+                    patHex += b;
+                } else patHex += "?? ";
+            } else {
+                char b[4]; sprintf_s(b, "%02X ", pb.value); patHex += b;
+            }
+        }
+        _plugin_logprintf("[erc++] Searching for: %s [%s]%s\n",
+            sa.pattern.c_str(), patHex.c_str(), filterDesc.c_str());
+    }
 
     auto mods = getLoadedModules();
     if (mods.empty()) {
@@ -1747,7 +2054,6 @@ static void doSearch(const SearchArgs& sa, bool modulesOnly) {
     int skipped   = 0;
 
     for (auto& mod : mods) {
-        // Filter by module list if specified
         if (!sa.modules.empty()) {
             bool found = false;
             for (auto& wantedMod : sa.modules) {
@@ -1770,73 +2076,71 @@ static void doSearch(const SearchArgs& sa, bool modulesOnly) {
                                buf.data(), mod.size, &bytesRead) || bytesRead == 0)
             continue;
 
-        // Fast byte-level scan
-        auto hits = searchInBuffer(buf.data(), bytesRead, mod.base, pat);
+        // ★ Recolectar candidatos según modo
+        std::vector<ZydisHit> candidates;
 
-        // Estructura local para no llamar dos veces a getPagePermissions
-        struct ValidHit {
-            duint       addr;
-            std::string perms;
-        };
-        std::vector<ValidHit> validHits;
+        if (zydisMode) {
+            // ── Zydis scan ─────────────────────────────────────────────
+            candidates = zydisSearchHits(
+                buf.data(), bytesRead, mod.base,
+                gadgetParts,
+                sa.badChars, sa.badCharsAddrOnly,
+                sa.permFilters);
+        } else {
+            // ── Byte-scan + validate ───────────────────────────────────
+            auto hits = searchInBuffer(buf.data(), bytesRead, mod.base, pat);
+            for (duint addr : hits) {
+                size_t matchLen = pat.size();
 
-        for (duint addr : hits) {
-            size_t matchLen = 0;
-
-            // 1) validación gadget
-            if (!gadgetParts.empty()) {
-                if (!validateGadget(addr, gadgetParts, &matchLen))
-                    continue;
-            } else {
-                matchLen = pat.size();
-            }
-
-            // 2) badchars (barato)
-            if (!sa.badChars.empty()) {
-                size_t off = (size_t)(addr - mod.base);
-                if (off + matchLen > bytesRead) continue;
-                if (containsBadChars(buf.data() + off, matchLen, sa.badChars))
-                    continue;
-            }
-
-            // 3) permisos de memoria (syscall) — solo si hay filtro
-            std::string perms = getPagePermissions(addr);
-            if (!sa.permFilters.empty()) {
-                bool match = false;
-                for (auto& p : sa.permFilters) {
-                    if (perms == p) { match = true; break; }
+                if (!sa.badChars.empty()) {
+                    size_t off = (size_t)(addr - mod.base);
+                    if (off + matchLen > bytesRead) continue;
+                    if (!sa.badCharsAddrOnly &&
+                        containsBadChars(buf.data() + off, matchLen, sa.badChars))
+                        continue;
+                    if (addrContainsBadChars(addr, sa.badChars))
+                        continue;
                 }
-                if (!match) continue;
-            }
 
-            // 4) regex contra "<module>: <disasm> | <formatted_line>"
+                std::string perms = getPagePermissions(addr);
+                if (!sa.permFilters.empty()) {
+                    bool ok = false;
+                    for (auto& p : sa.permFilters) if (perms == p) { ok = true; break; }
+                    if (!ok) continue;
+                }
+
+                candidates.push_back({ addr, perms });
+            }
+        }
+
+        // Aplicar regex por hit y volcar resultados
+        struct FinalHit { duint addr; std::string perms; };
+        std::vector<FinalHit> finalHits;
+
+        for (auto& h : candidates) {
             if (useRegex) {
                 size_t insnCount = gadgetParts.empty() ? 1 : gadgetParts.size();
-                std::string disasm = disassembleAt(addr, insnCount);
+                std::string disasm = disassembleAt(h.addr, insnCount);
 
-                // Reconstruir la MISMA línea que se imprimirá más abajo:
-                //   _plugin_logprintf("[erc++]    %s  %s  [%s]\n", addr, mod.name, perms);
-                // (sin el \n, y sin códigos ANSI, porque los hits no llevan color)
                 std::string formatted =
-                    std::string("[erc++]    ") + fmtAddr(addr) +
-                    "  " + mod.name + "  [" + perms + "]";
+                    std::string("[erc++]    ") + fmtAddr(h.addr) +
+                    "  " + mod.name + "  [" + h.perms + "]";
 
-                std::string haystack = mod.name + ": " + disasm +
-                                       " | " + formatted;
+                std::string haystack =
+                    mod.name + ": " + disasm + " | " + formatted;
 
                 if (!std::regex_search(haystack, regexFilter))
                     continue;
             }
-
-            validHits.push_back({ addr, perms });
+            finalHits.push_back({ h.addr, h.perms });
         }
 
-        if (!validHits.empty()) {
+        if (!finalHits.empty()) {
             _plugin_logprintf("[erc++] ── %s ──\n", mod.name.c_str());
             _plugin_logprintf("[erc++]    ASLR:%-4s SafeSEH:%-4s DEP:%-4s Rebase:%-4s\n",
                 flags.aslr?"yes":"no", flags.safeseh?"yes":"no",
                 flags.dep?"yes":"no",  flags.rebase?"yes":"no");
-            for (auto& h : validHits) {
+            for (auto& h : finalHits) {
                 _plugin_logprintf("[erc++]    %s  %s  [%s]\n",
                     fmtAddr(h.addr).c_str(), mod.name.c_str(), h.perms.c_str());
                 ++totalHits;
@@ -1844,6 +2148,7 @@ static void doSearch(const SearchArgs& sa, bool modulesOnly) {
         }
     }
 
+    dbgClose();
     _plugin_logprintf("[erc++] ────────────────────────────────\n");
     _plugin_logprintf("[erc++] Found %d result(s)  |  %d module(s) skipped by filters\n",
         totalHits, skipped);
