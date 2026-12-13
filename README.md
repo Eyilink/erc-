@@ -1,23 +1,52 @@
 # erc++ — x64dbg plugin
 
-Plugin para x64dbg que reemplaza la funcionalidad de búsqueda de ERC con una interfaz limpia y filtros confiables.
+Plugin para x64dbg: búsqueda en memoria, patrones cíclicos, análisis de crash
+y ROP gadget hunting con desensamblado Zydis.
+
+Toda la documentación de comandos y flags está integrada:
+
+```
+erc++ -help
+```
 
 ---
 
-## Instalación rápida
+## Instalación
 
 ### 1. Prerequisitos
 
-- Visual Studio 2022 (o Build Tools for Visual Studio) con la carga de trabajo **"Desktop development with C++"**
+- Windows 10 / 11
+- Visual Studio 2022 (o Build Tools for VS) con la carga de trabajo
+  **"Desktop development with C++"**
 - x64dbg instalado
+- **vcpkg** con **Zydis** instalado para x86 y x64
 
-### 2. Descargar el SDK de x64dbg
+### 2. Instalar vcpkg + Zydis (una sola vez)
 
-Descarga el SDK oficial desde las releases de x64dbg:
+```powershell
+# Clona vcpkg si no lo tienes
+git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
+cd C:\vcpkg
+.\bootstrap-vcpkg.bat
+.\vcpkg integrate install
+
+# Instala Zydis para ambas arquitecturas
+.\vcpkg install zydis:x86-windows zydis:x64-windows
+```
+
+> Si instalas vcpkg en otra ruta, edita la variable `$VcpkgRoot` al inicio
+> de `build.ps1`.
+
+### 3. Descargar el SDK de x64dbg
+
+Descarga el SDK desde las releases oficiales:
+
 ```
 https://github.com/x64dbg/x64dbg/releases
 ```
-Extrae la carpeta `pluginsdk\` al lado de `build.ps1`:
+
+Extrae `pluginsdk\` al lado de `build.ps1`:
+
 ```
 erc_plus\
 ├── erc_plus.cpp
@@ -33,9 +62,7 @@ erc_plus\
         └── x64bridge.lib
 ```
 
-### 3. Compilar
-
-If you have previous compilation artifacts, you need to erase them for modifications to be taken into account.
+### 4. Compilar
 
 ```powershell
 # Ambas arquitecturas (default)
@@ -51,11 +78,17 @@ If you have previous compilation artifacts, you need to erase them for modificat
 .\build.ps1 -X64dbgRoot "D:\Tools\x64dbg\release"
 ```
 
-El script compila, verifica la arquitectura del DLL producido y lo copia automáticamente a la carpeta `plugins\` de x64dbg.
+El script:
 
-### 4. Cargar
+- Localiza `cl.exe` con `vswhere` (no requiere Developer Command Prompt)
+- Enlaza Zydis desde `%VcpkgRoot%\installed\<triplet>\`
+- Verifica la arquitectura del `.dpXX` producido
+- Copia el `.dp32` / `.dp64` a `plugins\` de x64dbg
 
-Reinicia x64dbg. El plugin aparece en la consola:
+### 5. Cargar
+
+Reinicia x64dbg. En la consola:
+
 ```
 [erc++] loaded. Type 'erc++ -help' to get started.
 ```
@@ -64,149 +97,65 @@ Reinicia x64dbg. El plugin aparece en la consola:
 
 ## Uso
 
-### Ayuda
+El plugin expone un único comando, `erc++`. Para ver todos los comandos,
+patrones, flags y ejemplos:
 
 ```
 erc++ -help
 ```
 
-### SearchMemory
+Cubre:
 
-Busca en **toda la memoria del proceso** (módulos + heap + stack).
-
-```
-erc++ -SearchMemory "<patrón>" [filtros]
-```
-
-**Filtros disponibles** (excluyen módulos que TIENEN esa protección):
-
-| Flag       | Qué excluye                              |
-|------------|------------------------------------------|
-| `-ASLR`    | Módulos con ASLR activado                |
-| `-SafeSEH` | Módulos con SafeSEH activado             |
-| `-DEP`     | Módulos con DEP/NXCompat activado        |
-| `-Rebase`  | Módulos con Rebase activado              |
-
-**Ejemplos:**
-
-```
-erc++ -SearchMemory, "jmp esp"
-erc++ -SearchMemory, "FF E4", -ASLR
-erc++ -SearchMemory, "FF E4", -ASLR, -DEP
-erc++ -SearchMemory, "jmp esp", -ASLR, -SafeSEH, -DEP, -Rebase
-erc++ -SearchModules, "jmp esp", -Modules, "kernel32.dll,user32.dll"
-erc++ -SearchModules, "FF E4", -Modules, ntdll.dll, -ASLR, -SafeSEH
-```
-
-### SearchModules
-
-Igual que SearchMemory pero **restringido a módulos específicos**.
-
-```
-erc++ -SearchModules "<patrón>" -Modules mod1.dll,mod2.dll [filtros]
-```
-
-**Ejemplos:**
-
-```
-# Buscar JMP ESP solo en kernel32 y user32
-erc++ -SearchModules, "jmp esp", -Modules, "kernel32.dll,user32.dll"
-
-# Buscar en ntdll, excluyendo si tiene ASLR
-erc++ -SearchModules, "FF E4", -Modules, ntdll.dll, -ASLR
-
-# Varios módulos con varios filtros
-erc++ -SearchModules, "FF E4", -Modules, ntdll.dll, -ASLR, -SafeSEH
-```
-
----
-
-## Patrones soportados
-
-### Hex bytes
-```
-FF E4
-FFE4
-\xFF\xE4
-0xFF 0xE4
-```
-
-### Mnemonics (sin distinguir mayúsculas)
-```
-jmp esp      jmp eax      jmp ebx      jmp ecx
-jmp edx      jmp esi      jmp edi      jmp ebp
-jmp rsp      jmp rax      jmp rbx      (x64)
-call esp     call eax     call ebx     ...
-pop eax      pop ebx      pop ecx      pop edx
-pop esi      pop edi      pop ebp
-push esp     push eax
-ret          nop
-```
-
----
-
-## Formato de salida
-
-```
-[erc++] Searching for: jmp esp [FF E4 ] -ASLR -SafeSEH
-[erc++] ── kernel32.dll ──
-[erc++]    ASLR:no   SafeSEH:no   DEP:yes  Rebase:no
-[erc++]    0x7C86467B  kernel32.dll
-[erc++]    0x7C864B3F  kernel32.dll
-[erc++] ────────────────────────────────
-[erc++] Found 2 result(s)  |  3 module(s) skipped by filters
-```
-
----
-
-## Flags de seguridad explicados
-
-| Flag    | PE Header                      | Descripción                                              |
-|---------|--------------------------------|----------------------------------------------------------|
-| ASLR    | `DYNAMIC_BASE` (0x0040)        | El módulo puede ser cargado en dirección aleatoria       |
-| SafeSEH | Load Config / SEHandlerCount   | Los manejadores de excepción están validados             |
-| DEP     | `NX_COMPAT` (0x0100)           | Stack/heap marcados como no ejecutables                  |
-| Rebase  | Igual que ASLR                 | El módulo tiene dirección base variable                  |
-
----
-
-## Workflow típico para buffer overflow clásico (x86, sin DEP)
-
-```
-# 1. Ver qué hay en el proceso
-erc++ -SearchMemory, "jmp esp", -ASLR
-
-# 2. Si hay demasiados resultados, filtrar más
-erc++ -SearchMemory, "jmp esp", -ASLR, -SafeSEH, -Rebase
-
-# 3. Si sabes que kernel32 no tiene ASLR en tu target
-erc++ -SearchModules, "jmp esp", -Modules, kernel32.dll, -ASLR
-
-# 4. Usar la dirección resultante como return address en el exploit
-```
+- `-SearchMemory` / `-SearchModules` — búsqueda por bytes, mnemonic o gadget
+- `-Query <file>` — búsqueda masiva desde fichero (una línea = un patrón)
+- `-ListModules` — enumerar módulos con flags PE y permisos de página
+- `--Pattern c|o` — generar pattern cíclico / buscar offset
+- `-analyze` — clasificación del crash + esqueleto Python
+- Filtros: `-ASLR`, `-SafeSEH`, `-DEP`, `-Rebase`, `-b`, `-baddr`,
+  `-RX` / `-RWX` / …, `-FilterRegex`
 
 ---
 
 ## Compilación manual (sin PowerShell)
 
+Desde el **Developer Command Prompt de VS2022**:
+
 ```bat
-rem x64 — desde Developer Command Prompt de VS2022
+rem Ajusta esta ruta si instalaste vcpkg en otro sitio
+set VCPKG=C:\vcpkg\installed
+
+rem ── x64 ──────────────────────────────────────────────────────────
 cl /EHsc /W3 /O2 /LD /DWIN32 /D_WINDOWS /D_USRDLL /DUNICODE /D_UNICODE ^
-   /I"pluginsdk" ^
+   /DZYDIS_STATIC_BUILD ^
+   /I"pluginsdk" /I"%VCPKG%\x64-windows\include" ^
    erc_plus.cpp ^
    /Fe:erc_plus.dp64 ^
    /link /DEF:erc_plus.def ^
    pluginsdk\x64\x64dbg.lib ^
    pluginsdk\x64\x64bridge.lib ^
+   "%VCPKG%\x64-windows\lib\zydis.lib" ^
    psapi.lib
 
-rem x86
+rem ── x86 ──────────────────────────────────────────────────────────
 cl /EHsc /W3 /O2 /LD /DWIN32 /D_WINDOWS /D_USRDLL /DUNICODE /D_UNICODE ^
-   /I"pluginsdk" ^
+   /DZYDIS_STATIC_BUILD ^
+   /I"pluginsdk" /I"%VCPKG%\x86-windows\include" ^
    erc_plus.cpp ^
    /Fe:erc_plus.dp32 ^
    /link /DEF:erc_plus.def ^
    pluginsdk\x32\x32dbg.lib ^
    pluginsdk\x32\x32bridge.lib ^
+   "%VCPKG%\x86-windows\lib\zydis.lib" ^
    psapi.lib
 ```
+
+---
+
+## Solución de problemas
+
+| Síntoma | Causa probable | Fix |
+|---|---|---|
+| `ZydisDecoderDecodeFull` no encontrado | vcpkg instaló Zydis v3 | `.\vcpkg upgrade` o `.\vcpkg install zydis --recurse` |
+| `__declspec(dllimport)` en símbolos Zydis | falta `ZYDIS_STATIC_BUILD` | revisa `/DZYDIS_STATIC_BUILD` en `clArgs` |
+| `pluginsdk\...\*.lib not found` | SDK no extraído junto a `build.ps1` | ver paso 3 |
+| Plugin no aparece tras reiniciar | arquitectura incorrecta del `.dpXX` | recompila con `-Platform both` |
