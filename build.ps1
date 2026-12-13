@@ -57,6 +57,16 @@ function Build-Plugin {
     $plugDir  = "$X64dbgRoot\$libDir\plugins"
     $sdkLib   = "$sdkBase\$libDir"
 
+    # --- Añade esto al principio del script, después de los parámetros ---
+    $VcpkgRoot = "C:\vcpkg" # Ajusta si lo instalaste en otro sitio
+    # ... dentro de Build-Plugin ...
+
+    # Determinar la tripleta de vcpkg y las rutas de Zydis
+    $vcpkgTriplet = if ($arch -eq "x64") { "x64-windows-static" } else { "x86-windows-static" }
+    $vcpkgInstalled = "$VcpkgRoot\installed\$vcpkgTriplet"
+    $zydisInclude   = "$vcpkgInstalled\include"
+    $zydisLibDir    = "$vcpkgInstalled\lib"
+
     Write-Host ""
     Write-Host "=== Building $arch ===" -ForegroundColor Cyan
 
@@ -69,7 +79,13 @@ function Build-Plugin {
 
     # Build the cl.exe command as a single line (no backtick line-continuation
     # inside the bat file – cmd.exe does not understand PowerShell backticks).
-    $clArgs = "/EHsc /W3 /O2 /LD /DWIN32 /D_WINDOWS /D_USRDLL /DUNICODE /D_UNICODE /I`"$sdkBase`" `"$src`" /Fe:`"$out`" /link /DEF:`"$def`" `"$sdkLib\$dbgLib`" `"$sdkLib\$bridgeLib`" psapi.lib"
+    # Línea de compilación modificada
+    $clArgs = "/EHsc /W3 /O2 /LD /DWIN32 /D_WINDOWS /D_USRDLL /DUNICODE /D_UNICODE " +
+              "/I`"$sdkBase`" /I`"$zydisInclude`" " +
+              "`"$src`" /Fe:`"$out`" " +
+              "/link /DEF:`"$def`" " +
+              "`"$sdkLib\$dbgLib`" `"$sdkLib\$bridgeLib`" " +
+              "`"$zydisLibDir\zydis.lib`" psapi.lib"
 
     $clCmd = "call `"$vcvarsall`" $vcArch" + [Environment]::NewLine + "cl $clArgs"
 
