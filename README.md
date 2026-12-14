@@ -8,6 +8,7 @@ Toda la documentación de comandos y flags está integrada:
 ```
 erc++ -help
 ```
+Ademas, si hay un punto de interrupcion en una direccion objetiva, erc++ no sera capable de encontrar la busqueda porque el punto de interrupcion altera el codigo para anadir 0xCC lo que rompe la busqueda en esta dirreccion.
 
 ---
 
