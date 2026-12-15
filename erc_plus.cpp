@@ -126,6 +126,8 @@ struct SearchArgs {
     std::string              queryFile;
     bool                     hasQuery      = false;
     bool badCharsAddrOnly = false;   // -baddr
+    std::string              filterFunction;
+    bool                     hasFilterFunction = false;
 };
 
 // ─── get loaded modules ───────────────────────────────────────────────────────
@@ -1435,6 +1437,8 @@ static void printHelp() {
         "    the FIRST hit (or NOT FOUND), one result per input line.\n"
         "    All filters apply: -Modules (glob), -ASLR/-SafeSEH/-DEP/-Rebase,\n"
         "    -b, -RX/-RWX/..., -FilterRegex (filters the PATTERN LINES).\n\n"
+        "    erc++ -SearchMemory, -F, kernel32.VirtualAlloc\n"
+        "    erc++ -SearchModules, -F, kernel32.VirtualAlloc, -Modules, msrmfilter03.dll\n"
         "  erc++ --Pattern, c, <length>\n"
         "    Generate a unique cyclic pattern (ASCII + hex).\n\n"
         "  erc++ --Pattern, o, <value>\n"
@@ -1593,6 +1597,23 @@ static bool parseFlags(SearchArgs& sa, int argc, char* argv[], int start) {
             sa.queryFile = next;
             sa.hasQuery  = true;
         }
+        else if (lo == "-f" || lo == "-function") {
+            if (i + 1 >= argc) {
+                logErr("-F requires a symbol name");
+                return false;
+            }
+            ++i;
+            std::string next(argv[i]);
+            size_t a = next.find_first_not_of(" \t'\"");
+            size_t b = next.find_last_not_of(" \t'\"");
+            if (a != std::string::npos) next = next.substr(a, b - a + 1);
+            if (next.empty()) {
+                logErr("-F symbol is empty");
+                return false;
+            }
+            sa.filterFunction    = next;
+            sa.hasFilterFunction = true;
+        }
         else {
             // Filtro de permisos: -R, -RW, -RX, -RWX, -X, -W, ...
             std::string permSpec;
@@ -1626,9 +1647,9 @@ static SearchArgs parseArgv(int argc, char* argv[], int start) {
 
     if (!parseFlags(sa, argc, argv, i)) return sa;
 
-    // Se necesita al menos uno de: patrón o -Query
-    if (sa.pattern.empty() && !sa.hasQuery) {
-        logErr("No pattern specified and no -Query file provided.");
+    // Se necesita al menos uno de: patrón, -Query, o -F
+    if (sa.pattern.empty() && !sa.hasQuery && !sa.hasFilterFunction) {
+        logErr("No pattern specified and no -Query/-F provided.");
         return sa;
     }
 
@@ -1882,6 +1903,23 @@ static void doQuerySearch(const SearchArgs& sa) {
             continue;
         }
 
+    	if (sa.hasFilterFunction) {
+            duint fn = DbgValFromString(sa.filterFunction.c_str());
+            if (fn == 0) {
+                _plugin_logprintf("[erc++] \"%s\": -F cannot resolve '%s'\n",
+                    line.c_str(), sa.filterFunction.c_str());
+                ++invalidCount;
+                continue;
+            }
+            std::ostringstream oss;
+            for (int k = (int)sizeof(duint) - 1; k >= 0; --k) {
+                char bb[4];
+                sprintf_s(bb, "%02X ", (uint8_t)((fn >> (8 * k)) & 0xFF));
+                oss << bb;
+            }
+            line = oss.str();   // sobrescribe la línea con los bytes
+        }
+
         std::vector<PatternByte> pat;
         std::vector<GadgetPart>  gadgetParts;
         if (!resolvePattern(line, pat, gadgetParts) ||
@@ -1984,7 +2022,28 @@ static void doSearch(const SearchArgs& sa, bool modulesOnly) {
         }
     }
 
-    if (!resolvePattern(sa.pattern, pat, gadgetParts)) return;
+    // Si hay -F sin patrón explícito, resolver el símbolo y usar sus bytes
+    if (sa.hasFilterFunction && sa.pattern.empty()) {
+        duint fn = DbgValFromString(sa.filterFunction.c_str());
+        if (fn == 0) {
+            logErr("Cannot resolve symbol '" + sa.filterFunction + "'");
+            return;
+        }
+        _plugin_logprintf("[erc++] -F '%s' -> 0x%p\n",
+            sa.filterFunction.c_str(), (void*)fn);
+
+        for (int k = 0; k < (int)sizeof(duint); ++k) {
+            uint8_t b = (uint8_t)((fn >> (8 * k)) & 0xFF);
+            pat.push_back({b, false, false, 0x00, 0xFF});
+        }
+    }
+    else if (!sa.pattern.empty()) {
+        if (!resolvePattern(sa.pattern, pat, gadgetParts)) return;
+    }
+    else {
+        logErr("No pattern and no -F symbol provided.");
+        return;
+    }
 
     // ★ Distinguir: pat.empty() + gadgetParts NO vacío → Zydis scan
     const bool zydisMode = pat.empty() && !gadgetParts.empty();
@@ -2226,10 +2285,11 @@ static bool cbCommand(int argc, char* argv[]) {
             return true;
         }
 
-        if (sa.pattern.empty()) {
+        if (sa.pattern.empty() && !sa.hasFilterFunction) {
             logErr("No pattern specified.");
             return true;
         }
+
         if (modulesOnly && sa.modules.empty()) {
             logErr("-SearchModules requires -Modules \"mod1.dll,mod2.dll,...\"");
             return true;
