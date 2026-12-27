@@ -50,7 +50,7 @@ Si ya tenías instalados los triplets dinámicos y quieres liberar espacio:
 > Si instalas vcpkg en otra ruta, edita la variable `$VcpkgRoot` al inicio
 > de `build.ps1`.
 
-### 3. Descargar el SDK de x64dbg
+### 3. Para x96dbg, descargar el SDK de x64dbg
 
 Descarga el SDK desde las releases oficiales:
 
@@ -77,6 +77,8 @@ erc_plus\
 
 ### 4. Compilar
 
+#### A. Para x96dbg:
+
 ```powershell
 # Ambas arquitecturas (default)
 .\build.ps1
@@ -90,13 +92,25 @@ erc_plus\
 # Si x64dbg no está en C:\x64dbg
 .\build.ps1 -X64dbgRoot "D:\Tools\x64dbg\release"
 ```
-
 El script:
 
 - Localiza `cl.exe` con `vswhere` (no requiere Developer Command Prompt)
 - Enlaza Zydis estático desde `%VcpkgRoot%\installed\<triplet>-static\`
 - Verifica la arquitectura del `.dpXX` producido
 - Copia el `.dp32` / `.dp64` a `plugins\` de x64dbg
+
+
+#### B. Para WinDbg:
+
+```powershell
+cl /EHsc /O2 /LD /MT /DUNICODE /D_UNICODE ercplus.cpp /Fe:ercplus.dll /I"C:\vcpkg\installed\x64-windows-static\include" /link /DEF:ercplus.def  /LIBPATH:"C:\vcpkg\installed\x64-windows-static\lib" dbgeng.lib psapi.lib Zydis.lib
+```
+Para cargar, la extension en WinDbg:
+```
+.load C:\ruta\ercplus.dll
+!ercplus -help
+```
+
 
 ### 5. Verificar el enlazado estático (recomendado)
 
@@ -113,6 +127,8 @@ paso 2 y el `$vcpkgTriplet` del `build.ps1`.
 
 ### 6. Cargar
 
+#### A. Para x96dbg:
+
 Reinicia x64dbg. En la consola (pestaña **Log**):
 
 ```
@@ -121,6 +137,14 @@ Reinicia x64dbg. En la consola (pestaña **Log**):
 
 Si en su lugar ves `Invalid value: 'erc'`, el plugin no cargó — mira la
 sección de troubleshooting.
+
+#### B. Para WinDbg:
+
+Para cargar, la extension en WinDbg, ejecutar estos commandos en la consola WinDbg:
+```
+.load C:\ruta\ercplus.dll
+!ercplus -help
+```
 
 ---
 
