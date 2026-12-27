@@ -1,0 +1,7 @@
+LIBRARY ercplus
+
+EXPORTS
+    DebugExtensionInitialize    @1
+    DebugExtensionUninitialize  @2
+    DebugExtensionNotify        @3
+    ercplus                     @4
